@@ -1,0 +1,210 @@
+================================================================
+ AWS CLI COMMANDS CHEAT SHEET
+================================================================
+ Prereq : aws --version   (AWS CLI v2)
+ Docs   : https://awscli.amazonaws.com/v2/documentation/api/latest/
+ Usage  : aws <service> <operation> [--options]
+         Add --output table|json|text  and --query for filtering
+================================================================
+
+
+----------------------------------------------------------------
+ 0. CONFIGURE / AUTH
+----------------------------------------------------------------
+aws configure                                   # access key, secret, region, format
+aws configure list                              # show current config
+aws configure --profile dev                     # named profile
+aws sts get-caller-identity                     # who am I / account id
+export AWS_PROFILE=dev                          # use a profile for the session
+aws configure set region us-east-1
+
+
+----------------------------------------------------------------
+ 1. EC2
+----------------------------------------------------------------
+aws ec2 describe-instances \
+  --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,PublicIpAddress]' \
+  --output table
+
+aws ec2 describe-instances --filters "Name=instance-state-name,Values=running"
+aws ec2 run-instances --image-id ami-0abcdef1234567890 --instance-type t3.micro \
+  --key-name my-key --security-group-ids sg-0123456789abcdef0 --count 1
+aws ec2 start-instances   --instance-ids i-0123456789abcdef0
+aws ec2 stop-instances    --instance-ids i-0123456789abcdef0
+aws ec2 reboot-instances  --instance-ids i-0123456789abcdef0
+aws ec2 terminate-instances --instance-ids i-0123456789abcdef0
+aws ec2 describe-key-pairs
+aws ec2 describe-security-groups
+aws ec2 describe-volumes
+aws ec2 describe-images --owners self amazon
+
+
+----------------------------------------------------------------
+ 2. S3
+----------------------------------------------------------------
+aws s3 ls                                       # list buckets
+aws s3 ls s3://my-bucket/ --recursive --human-readable --summarize
+aws s3 mb s3://my-bucket                        # make bucket
+aws s3 rb s3://my-bucket --force                # remove bucket + objects
+aws s3 cp file.txt s3://my-bucket/
+aws s3 cp s3://my-bucket/file.txt .
+aws s3 cp ./dir s3://my-bucket/dir --recursive
+aws s3 sync ./local s3://my-bucket/remote       # add --delete to mirror
+aws s3 mv s3://my-bucket/a.txt s3://my-bucket/b.txt
+aws s3 rm s3://my-bucket/file.txt
+aws s3 rm s3://my-bucket/prefix --recursive
+aws s3 presign s3://my-bucket/file.txt --expires-in 3600
+aws s3api put-bucket-versioning --bucket my-bucket \
+  --versioning-configuration Status=Enabled
+aws s3api get-bucket-location --bucket my-bucket
+
+
+----------------------------------------------------------------
+ 3. IAM
+----------------------------------------------------------------
+aws iam list-users
+aws iam list-roles
+aws iam list-policies --scope Local
+aws iam create-user --user-name dev
+aws iam attach-user-policy --user-name dev \
+  --policy-arn arn:aws:iam::aws:policy/ReadOnlyAccess
+aws iam create-access-key --user-name dev
+aws iam delete-access-key --user-name dev --access-key-id AKIA...
+aws iam get-role --role-name my-role
+aws iam list-attached-role-policies --role-name my-role
+aws sts assume-role --role-arn arn:aws:iam::123456789012:role/my-role \
+  --role-session-name test
+
+
+----------------------------------------------------------------
+ 4. VPC / NETWORKING
+----------------------------------------------------------------
+aws ec2 describe-vpcs
+aws ec2 create-vpc --cidr-block 10.0.0.0/16
+aws ec2 describe-subnets
+aws ec2 describe-route-tables
+aws ec2 describe-internet-gateways
+aws ec2 describe-nat-gateways
+aws ec2 describe-security-groups
+aws ec2 authorize-security-group-ingress --group-id sg-0123456789abcdef0 \
+  --protocol tcp --port 22 --cidr 0.0.0.0/0
+aws ec2 revoke-security-group-ingress --group-id sg-0123456789abcdef0 \
+  --protocol tcp --port 22 --cidr 0.0.0.0/0
+
+
+----------------------------------------------------------------
+ 5. RDS
+----------------------------------------------------------------
+aws rds describe-db-instances \
+  --query 'DBInstances[].{ID:DBInstanceIdentifier,Engine:Engine,Endpoint:Endpoint.Address}' \
+  --output table
+aws rds create-db-snapshot --db-instance-identifier prod-db \
+  --db-snapshot-identifier prod-db-snap-$(date +%Y%m%d)
+aws rds describe-db-snapshots --db-instance-identifier prod-db
+aws rds reboot-db-instance --db-instance-identifier prod-db --force-failover
+aws rds create-db-instance-read-replica \
+  --db-instance-identifier prod-db-replica --source-db-instance-identifier prod-db
+
+
+----------------------------------------------------------------
+ 6. LAMBDA
+----------------------------------------------------------------
+aws lambda list-functions --query 'Functions[].FunctionName' --output table
+aws lambda get-function --function-name my-fn
+aws lambda invoke --function-name my-fn \
+  --payload '{"key":"value"}' --cli-binary-format raw-in-base64-out out.json
+aws lambda update-function-code --function-name my-fn --zip-file fileb://fn.zip
+aws lambda update-function-configuration --function-name my-fn \
+  --memory-size 512 --timeout 60
+aws logs tail /aws/lambda/my-fn --follow
+
+
+----------------------------------------------------------------
+ 7. ROUTE 53
+----------------------------------------------------------------
+aws route53 list-hosted-zones --query 'HostedZones[].{Id:Id,Name:Name}' --output table
+aws route53 list-resource-record-sets --hosted-zone-id Z1234567890ABC
+aws route53 create-hosted-zone --name example.com --caller-reference "$(date +%s)"
+aws route53 change-resource-record-sets --hosted-zone-id Z1234567890ABC \
+  --change-batch file://records.json
+aws route53 list-health-checks
+
+
+----------------------------------------------------------------
+ 8. ECS / EKS
+----------------------------------------------------------------
+aws ecs list-clusters
+aws ecs list-services --cluster my-cluster
+aws ecs describe-services --cluster my-cluster --services my-service
+aws ecs update-service --cluster my-cluster --service my-service --force-new-deployment
+aws ecs list-tasks --cluster my-cluster
+aws eks list-clusters
+aws eks update-kubeconfig --name my-cluster --region us-east-1
+aws eks describe-cluster --name my-cluster
+
+
+----------------------------------------------------------------
+ 9. CLOUDWATCH / LOGS
+----------------------------------------------------------------
+aws cloudwatch list-metrics --namespace AWS/EC2
+aws cloudwatch get-metric-statistics --namespace AWS/EC2 \
+  --metric-name CPUUtilization --dimensions Name=InstanceId,Value=i-0123 \
+  --start-time 2026-01-01T00:00:00Z --end-time 2026-01-02T00:00:00Z \
+  --period 300 --statistics Average
+aws logs describe-log-groups
+aws logs tail /aws/lambda/my-fn --follow --since 1h
+aws logs filter-log-events --log-group-name /aws/lambda/my-fn --filter-pattern "ERROR"
+
+
+----------------------------------------------------------------
+ 10. CLOUDFORMATION / IaC
+----------------------------------------------------------------
+aws cloudformation list-stacks
+aws cloudformation describe-stacks --stack-name my-stack
+aws cloudformation deploy --template-file template.yaml --stack-name my-stack \
+  --capabilities CAPABILITY_IAM
+aws cloudformation validate-template --template-body file://template.yaml
+aws cloudformation delete-stack --stack-name my-stack
+aws cloudformation describe-stack-events --stack-name my-stack
+
+
+----------------------------------------------------------------
+ 11. SSM / SYSTEMS MANAGER
+----------------------------------------------------------------
+aws ssm describe-instance-information
+aws ssm start-session --target i-0123456789abcdef0
+aws ssm send-command --instance-ids i-0123456789abcdef0 \
+  --document-name "AWS-RunShellScript" --parameters commands="uptime"
+aws ssm get-parameter --name /my/app/config --with-decryption
+aws ssm put-parameter --name /my/app/config --value "x" --type SecureString --overwrite
+
+
+----------------------------------------------------------------
+ 12. COST / BILLING
+----------------------------------------------------------------
+aws ce get-cost-and-usage \
+  --time-period Start=2026-01-01,End=2026-02-01 \
+  --granularity MONTHLY --metrics BlendedCost
+aws ec2 describe-instances --query 'Reservations[].Instances[].InstanceType' --output text | sort | uniq -c
+aws budgets describe-budgets --account-id 123456789012
+
+
+----------------------------------------------------------------
+ 13. USEFUL QUERY TRICKS
+----------------------------------------------------------------
+# Table output
+aws ec2 describe-instances --output table
+
+# JMESPath filter
+aws ec2 describe-instances --query 'Reservations[].Instances[].InstanceId'
+
+# Text output piped to other tools
+aws ec2 describe-instances --query 'Reservations[].Instances[].InstanceId' --output text
+
+# Filter on a field
+aws ec2 describe-instances \
+  --filters "Name=tag:Env,Values=prod" "Name=instance-state-name,Values=running"
+
+# Paginate / handle large output
+aws s3api list-objects-v2 --bucket my-bucket --max-items 100 --output table
+================================================================

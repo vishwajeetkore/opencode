@@ -1,0 +1,20 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: product
+  namespace: argocd
+spec:
+  description: Product application (staging + production)
+  sourceRepos:
+    - https://github.com/vishwajeetkore/opencode.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: product-staging
+    - server: https://kubernetes.default.svc
+      namespace: product-prod
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"

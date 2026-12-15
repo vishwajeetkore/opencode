@@ -1,189 +1,245 @@
-# DevOps Commands Cheat Sheet
+# 📝 DevOps Commands Guide: Basic to Advanced
 
-A quick reference of commonly used DevOps commands, grouped by category.
+## 🚀 Basic Workflow (For Beginners)
+
+### 1. Create a simple file
+```bash
+# Create a file using echo
+echo "Hello, GitHub!" > hello.txt
+
+# Or use cat << EOF
+cat << 'EOF' > hello.txt
+Hello, GitHub!
+This is my first file
+EOF
+```
+
+### 2. Initialize Git repository
+```bash
+# Navigate to your project folder
+cd /path/to/your/folder
+
+# Initialize Git
+git init
+```
+
+### 3. Add and commit
+```bash
+# Add file to staging
+git add hello.txt
+
+# Make your first commit
+git commit -m "Add hello.txt file"
+```
+
+### 4. Connect to GitHub
+```bash
+# Replace with your GitHub URL
+git remote add origin https://github.com/your-username/your-repo.git
+```
+
+### 5. Push to GitHub
+```bash
+# Push your commits
+git push -u origin main
+```
+💡 **Note**: Use `master` instead of `main` if your repo uses the old default branch.
 
 ---
 
-## 1. Version Control (Git)
+## 🎯 Intermediate Workflow (Real Projects)
 
+### 1. Create project structure
 ```bash
-git clone <repo-url>              # Clone a repository
-git status                        # Check working tree status
-git add .                         # Stage all changes
-git commit -m "message"           # Commit staged changes
-git push origin <branch>          # Push to remote
-git pull                          # Fetch and merge from remote
-git branch -a                     # List all branches
-git checkout -b <new-branch>      # Create and switch to new branch
-git merge <branch>                # Merge a branch
-git log --oneline                 # View commit history
-git stash                         # Temporarily save changes
-git stash pop                     # Restore stashed changes
+# Create directory structure
+mkdir -p project/{src,tests,docs}
+cd project
+
+# Create multiple files
+echo "console.log('Hello World');" > src/index.js
+echo "def test_function(): pass" > tests/test.py
+echo "# Project Documentation" > README.md
+```
+
+### 2. Set up Git properly
+```bash
+# Configure Git (do once)
+git config --global user.name "Your Name"
+git config --global user.email "your.email@example.com"
+
+# Initialize and create initial commit
+git init
+git add .
+git commit -m "Initial commit: Project setup"
+```
+
+### 3. Connect to existing GitHub repo
+```bash
+# Get your GitHub repo URL from github.com
+git remote add origin https://github.com/your-username/your-repo.git
+```
+
+### 4. Branching strategy
+```bash
+# Create and switch to development branch
+git checkout -b develop
+
+# Make changes on develop
+git add src/new-feature.js
+git commit -m "Add new feature"
+
+# Push branch
+git push -u origin develop
 ```
 
 ---
 
-## 2. Containers (Docker)
+## 🏆 Advanced Workflow (Professional DevOps)
 
+### 1. Create project with GitHub CLI
 ```bash
-docker build -t myimage:tag .     # Build an image
-docker run -d -p 8080:80 myimage  # Run a container (detached, port mapping)
-docker ps                         # List running containers
-docker ps -a                      # List all containers
-docker images                     # List images
-docker stop <container-id>        # Stop a container
-docker rm <container-id>          # Remove a container
-docker rmi <image-id>             # Remove an image
-docker exec -it <container> bash  # Exec into a running container
-docker logs -f <container>        # Follow container logs
-docker-compose up -d              # Start services defined in compose file
-docker-compose down               # Stop and remove compose services
+# Install GitHub CLI (gh) if not installed
+# macOS: brew install gh
+# Ubuntu: apt install gh
+# Then authenticate
+gh auth login
+
+# Create repo on GitHub and clone locally
+gh repo create your-username/your-repo --public
+cd your-repo
+```
+
+### 2. Advanced project setup
+```bash
+# Create comprehensive project structure
+mkdir -p {src/{components,services,utils},tests/{unit,integration},docs,scripts,config}
+cd src
+npm init -y  # or pip init for Python
+npm install express --save
+```
+
+### 3. Git workflow with branches
+```bash
+# Create feature branch
+git checkout -b feature/awesome-component
+
+# Make multiple commits
+git add .
+git commit -m "Add component structure"
+git add src/components/awesome.js
+git commit -m "Implement awesome component"
+
+# Rebase onto main before merge
+git fetch origin
+git rebase origin/main
+
+# Create pull request via CLI
+gh pr create --title "Add awesome component" --body "Implements new component with tests"
+```
+
+### 4. Automated commits with GitHub Actions
+```bash
+# Create .github/workflows/ci.yml
+cat << 'EOF' > .github/workflows/ci.yml
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+      - run: npm install
+      - run: npm test
+EOF
+
+git add .
+git commit -m "Add GitHub Actions CI pipeline"
+git push origin develop
+```
+
+### 5. Using SSH keys (more secure)
+```bash
+# Generate SSH key (if not exists)
+ssh-keygen -t ed25529 -C "your.email@example.com"
+
+# Add to GitHub
+gh ssh-key add ~/.ssh/id_ed25529.pub
+
+# Use SSH remote
+git remote set-url origin git@github.com:your-username/your-repo.git
+```
+
+### 6. Advanced Git operations
+```bash
+# Stash uncommitted changes
+git stash push -m "Work in progress"
+
+# Apply and pop stash
+git stash apply
+git stash pop
+
+# Cherry-pick commits
+git cherry-pick abc123def456
+
+# Reset to specific commit
+git reset --hard abc123
+
+# Interactive rebase
+git rebase -i HEAD~3
 ```
 
 ---
 
-## 3. Container Orchestration (Kubernetes / kubectl)
+## 🛠️ Bonus: Using GitHub Web UI
 
-```bash
-kubectl get nodes                 # List cluster nodes
-kubectl get pods                  # List pods
-kubectl get all                   # List all resources
-kubectl apply -f manifest.yaml    # Apply a configuration
-kubectl delete -f manifest.yaml   # Delete resources from file
-kubectl logs -f <pod-name>        # View pod logs
-kubectl exec -it <pod> -- bash    # Exec into a pod
-kubectl describe pod <pod-name>   # Detailed pod info
-kubectl get services              # List services
-kubectl scale deployment <name> --replicas=3   # Scale a deployment
-kubectl rollout status deployment/<name>       # Check rollout status
-kubectl rollout undo deployment/<name>         # Rollback a deployment
-```
+### Create new file via browser:
+1. Go to `github.com/your-username/your-repo`
+2. Click `Add file` → `Create new file`
+3. Name: `new-file.txt`
+4. Content: Add your text
+5. Click `Commit new file`
+
+### Upload existing file:
+1. Click `Add file` → `Upload files`
+2. Drag & drop files or select from computer
+3. Add commit message
+4. Click `Commit changes`
 
 ---
 
-## 4. Configuration Management (Ansible)
+## 📋 Quick Reference Commands
 
-```bash
-ansible all -i inventory -m ping          # Ping all hosts
-ansible-playbook site.yml                 # Run a playbook
-ansible-playbook site.yml --check         # Dry run (check mode)
-ansible-vault encrypt file.yml            # Encrypt a file
-ansible-vault decrypt file.yml            # Decrypt a file
-ansible-galaxy install <role>             # Install a role from Galaxy
-```
-
----
-
-## 5. Infrastructure as Code (Terraform)
-
-```bash
-terraform init                        # Initialize working directory
-terraform plan                        # Show execution plan
-terraform apply                       # Apply changes
-terraform apply -auto-approve         # Apply without confirmation
-terraform destroy                     # Destroy infrastructure
-terraform destroy -auto-approve
-terraform fmt                         # Format config files
-terraform validate                    # Validate configuration
-terraform state list                  # List resources in state
-terraform output                      # Show output values
-```
+| Task | Command |
+|------|---------|
+| Create file | `echo "content" > filename` |
+| Initialize repo | `git init && git add . && git commit -m "init"` |
+| Add remote | `git remote add origin URL` |
+| Push changes | `git push origin branch-name` |
+| Create PR | `gh pr create --title "Title" --body "Description"` |
+| Check status | `git status` |
+| View history | `git log --oneline` |
 
 ---
 
-## 6. CI/CD
+## 🎯 Pro Tips
 
-### GitHub CLI (gh)
-```bash
-gh workflow run <workflow-id>         # Trigger a workflow
-gh run list                           # List recent runs
-gh run watch                          # Watch a run until completion
-```
+1. **Always pull before push**: `git pull origin main`
+2. **Use `.gitignore`**: `echo "node_modules/" > .gitignore`
+3. **Use branches**: Never commit directly to `main`/`master`
+4. **Use pull requests**: Always for team collaboration
+5. **Backup**: `git clone` to backup your work
 
-### Jenkins CLI (example)
-```bash
-java -jar jenkins-cli.jar -s http://jenkins:8080 build <job-name>
-```
+*This document was automatically generated and pushed to GitHub.*
 
 ---
 
-## 7. Cloud (AWS CLI)
+## 📞 Next Steps
 
-```bash
-aws configure                         # Set up credentials
-aws s3 ls                             # List S3 buckets
-aws s3 cp file.txt s3://bucket/       # Upload to S3
-aws ec2 describe-instances            # List EC2 instances
-aws iam list-users                    # List IAM users
-aws eks update-kubeconfig --region <region> --name <cluster>
-aws ecr get-login-password | docker login ...   # Authenticate to ECR
-```
+1. Clone this repository locally
+2. Make changes as needed
+3: Follow this guide to push updates
 
----
-
-## 8. Cloud (Azure CLI)
-
-```bash
-az login                              # Log in to Azure
-az account list                       # List subscriptions
-az group list                         # List resource groups
-az aks get-credentials --resource-group <rg> --name <cluster>
-az storage blob upload ...            # Upload to blob storage
-```
-
----
-
-## 9. Cloud (Google Cloud / gcloud)
-
-```bash
-gcloud auth login                     # Authenticate
-gcloud config set project <project-id>
-gcloud compute instances list         # List VM instances
-gcloud container clusters get-credentials <cluster>
-gsutil cp file.txt gs://bucket/       # Upload to Cloud Storage
-```
-
----
-
-## 10. Monitoring / Logging / Helm
-
-```bash
-kubectl top nodes                     # Node CPU/memory usage
-kubectl top pods                      # Pod CPU/memory usage
-helm repo add <name> <url>            # Add Helm repo
-helm install <release> <chart>        # Install Helm chart
-helm upgrade <release> <chart>        # Upgrade Helm release
-helm uninstall <release>              # Uninstall Helm release
-```
-
----
-
-## 11. Networking / Debugging
-
-```bash
-curl -I https://example.com           # HTTP headers
-telnet <host> <port>                  # Test port connectivity
-nc -zv <host> <port>                  # Netcat port scan
-dig example.com                       # DNS lookup
-nslookup example.com                  # DNS lookup
-traceroute example.com                # Network path trace
-```
-
----
-
-## 12. Useful One-Liners
-
-```bash
-# Find and kill a process on port 8080 (Linux/Mac)
-lsof -ti:8080 | xargs kill -9
-
-# Tail logs from all pods with a label
-kubectl logs -l app=myapp -f
-
-# Quick health check
-curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/health
-```
-
----
-
-> **Tip:** Replace placeholder values (like `<repo-url>`, `<container-id>`, `<pod-name>`) with your actual values before running any command.
+Happy DevOps! 🚀

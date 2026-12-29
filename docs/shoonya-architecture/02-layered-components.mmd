@@ -1,0 +1,49 @@
+flowchart LR
+    subgraph PRES["Presentation"]
+        CONSOLE["CLI / dashboard"]
+        ALERTS["Alert dispatcher"]
+    end
+
+    subgraph CTRL["Control plane"]
+        ORCH["Orchestrator"]
+        SCHED["Market calendar / scheduler"]
+        RECON["Reconciliation job"]
+    end
+
+    subgraph DOMAIN["Domain services"]
+        MDS["Market data service"]
+        STRAT["Strategy runtime"]
+        RISK["Risk engine"]
+        OMS["Order management service"]
+        PORT["Position and PnL"]
+    end
+
+    subgraph ADAPTERS["Infrastructure adapters"]
+        AUTH["Auth / session manager"]
+        REST["Shoonya REST client"]
+        WS["Shoonya WebSocket client"]
+        DB[("SQLite / PostgreSQL")]
+        OBS["Logs, metrics, audit"]
+    end
+
+    CONSOLE --> ORCH
+    ORCH --> SCHED
+    ORCH --> STRAT
+    ORCH --> RECON
+    WS --> MDS
+    MDS --> STRAT
+    STRAT --> RISK
+    RISK --> OMS
+    OMS --> REST
+    WS -->|"t=om order updates"| OMS
+    OMS --> PORT
+    OMS --> DB
+    MDS --> DB
+    PORT --> DB
+    RECON --> REST
+    RECON --> DB
+    AUTH --> REST
+    AUTH --> WS
+    OMS --> OBS
+    STRAT --> OBS
+    PORT --> ALERTS

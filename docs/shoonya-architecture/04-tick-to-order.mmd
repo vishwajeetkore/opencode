@@ -1,0 +1,33 @@
+sequenceDiagram
+    autonumber
+    participant MD as Market data WS
+    participant BAR as Bar builder
+    participant STR as Strategy runtime
+    participant RSK as Risk engine
+    participant OMS as Order manager
+    participant API as Noren REST API
+    participant OW as Order update WS
+    participant DB as State store
+
+    MD->>BAR: tick frame
+    BAR->>BAR: update active bar
+    alt Bar is still open
+        BAR-->>MD: keep collecting
+    else Bar closed
+        BAR->>STR: BarClosed event
+        STR->>RSK: Signal intent
+        RSK->>RSK: Pre-trade checks
+        alt Risk rejected
+            RSK-->>STR: RiskRejected with reason
+            STR->>DB: Persist signal and rejection
+        else Risk approved
+            RSK->>OMS: ApprovedOrder
+            OMS->>DB: Persist order as PENDING_NEW
+            OMS->>API: POST PlaceOrder with unique remarks
+            API-->>OMS: stat and norenordno or emsg
+            OMS->>DB: Bind broker id or mark UNKNOWN
+        end
+    end
+    OW-->>OMS: t=om order update
+    OMS->>DB: Append event and update projection
+    OMS->>OMS: Drive exits, stops, and alerts

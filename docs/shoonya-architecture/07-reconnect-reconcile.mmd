@@ -1,0 +1,11 @@
+flowchart TD
+    A["WebSocket connected"] --> B{"Disconnect or ping timeout?"}
+    B -- "No" --> A
+    B -- "Yes" --> C["DEGRADED: block new entries, keep exits"]
+    C --> D["Reconnect with backoff and re-subscribe"]
+    D --> E["REST snapshot: orders, trades, positions, limits"]
+    E --> F{"Local state equals broker state?"}
+    F -- "No" --> G["Stay SAFE and alert operator"]
+    G --> E
+    F -- "Yes" --> H["Resume entries after risk approval"]
+    H --> A

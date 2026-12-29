@@ -1,0 +1,29 @@
+flowchart TB
+    subgraph OPS["Operator"]
+        TRADER["Trader / Operator"]
+        CONSOLE["Console and alerts"]
+    end
+
+    subgraph BOT["Trading bot platform"]
+        ORCH["Orchestrator"]
+        CORE["Strategy + Risk + OMS"]
+        STORE[("State store")]
+    end
+
+    subgraph SHOONYA["Shoonya / Noren"]
+        REST["OAuth + REST API"]
+        WS["WebSocket gateway"]
+    end
+
+    EXCHANGE["Exchange"]
+
+    TRADER -->|"commands"| CONSOLE
+    CONSOLE -->|"start / stop / flatten"| ORCH
+    ORCH --> CORE
+    CORE --> STORE
+    STORE -->|"state and alerts"| CONSOLE
+    CORE -->|"orders and data requests"| REST
+    REST -->|"acks, positions, history"| CORE
+    WS -->|"ticks and order events"| CORE
+    REST -->|"routed orders"| EXCHANGE
+    EXCHANGE -->|"fills and market data"| REST

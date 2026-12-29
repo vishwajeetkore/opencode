@@ -1,0 +1,15 @@
+flowchart TD
+    START(["Closed bar"]) --> SIG{"Warmed up and signal?"}
+    SIG -- "No" --> WAIT(["Wait for next bar"])
+    SIG -- "Yes" --> RISK{"Mode and risk checks pass?"}
+    RISK -- "No" --> BLOCK["Block and log reason"]
+    RISK -- "Yes" --> OMS["Persist order, apply rate limit, send"]
+    OMS --> ACK{"Order accepted?"}
+    ACK -- "Rejected" --> WAIT
+    ACK -- "Timeout" --> RECON["Mark UNKNOWN and reconcile by remarks"]
+    RECON --> WAIT
+    ACK -- "Accepted" --> TRACK["Track via WS order updates"]
+    TRACK --> EXIT{"Position closed?"}
+    EXIT -- "No" --> TRACK
+    EXIT -- "Yes" --> WAIT
+    BLOCK --> WAIT

@@ -1,0 +1,18 @@
+sequenceDiagram
+    autonumber
+    actor User as Trader
+    participant Console as Operator console
+    participant Backend as Bot backend
+    participant OAuth as Shoonya OAuth
+    participant API as Noren REST API
+
+    User->>Console: Open login
+    Console->>OAuth: Redirect with client_id
+    OAuth-->>Console: Redirect with short-lived auth code
+    Console->>Backend: Send auth code
+    Backend->>Backend: checksum = SHA256(client_id + secret + code)
+    Backend->>API: GenAcsTok(uid, code, checksum)
+    API-->>Backend: access token (susertoken)
+    Backend->>Backend: Keep token in memory or secret store
+    Backend-->>Console: Session READY
+    Console-->>User: Authenticated

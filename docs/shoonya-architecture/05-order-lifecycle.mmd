@@ -1,0 +1,24 @@
+stateDiagram-v2
+    [*] --> PENDING_NEW
+    PENDING_NEW --> RISK_REJECTED: local risk fails
+    PENDING_NEW --> REJECTED: REST returns Not_Ok
+    PENDING_NEW --> UNKNOWN: timeout or transport error
+    PENDING_NEW --> OPEN: REST Ok and broker ack
+    UNKNOWN --> OPEN: found in OrderBook
+    UNKNOWN --> REJECTED: found as rejected
+    UNKNOWN --> NOT_FOUND: absent after reconcile window
+    OPEN --> TRIGGER_PENDING: SL-LMT accepted
+    TRIGGER_PENDING --> OPEN: trigger condition met
+    OPEN --> PARTIALLY_FILLED: partial fill
+    PARTIALLY_FILLED --> PARTIALLY_FILLED: more fills
+    PARTIALLY_FILLED --> FILLED: cumulative qty filled
+    OPEN --> FILLED: full fill
+    TRIGGER_PENDING --> CANCELED: cancel confirmed
+    OPEN --> CANCELED: cancel confirmed
+    PARTIALLY_FILLED --> CANCELED: remainder cancelled
+    OPEN --> REJECTED: exchange rejects
+    FILLED --> [*]
+    CANCELED --> [*]
+    REJECTED --> [*]
+    RISK_REJECTED --> [*]
+    NOT_FOUND --> [*]

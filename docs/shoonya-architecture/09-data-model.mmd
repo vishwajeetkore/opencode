@@ -1,0 +1,9 @@
+erDiagram
+    INSTRUMENTS ||--o{ BARS : stores
+    INSTRUMENTS ||--o{ SIGNALS : triggers
+    INSTRUMENTS ||--o{ ORDERS : trades
+    SIGNALS ||--o| ORDERS : creates
+    ORDERS ||--o{ ORDER_EVENTS : emits
+    ORDERS ||--o{ TRADES : fills
+    INSTRUMENTS ||--o{ POSITIONS : tracks
+    POSITIONS ||--o{ RISK_SNAPSHOTS : evaluates

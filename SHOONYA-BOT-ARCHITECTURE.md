@@ -1,371 +1,1379 @@
-# 📘 Shoonya API Trading Bot — Architecture Document
+# Shoonya API Trading Bot — Final Production Architecture & Implementation Blueprint
 
-> **Note:** The source repository `omkar222kore/ShoonyaAPI_Code` is private, so this document is based on the standard Shoonya (Finvasia) API trading-bot pattern. Once you share access to the actual repo (make it public, invite me as a collaborator, or paste the key files), I can regenerate this document with your exact file names, class names, function names, and logic flow.
+> **Document control**
+>
+> | Item | Value |
+> |---|---|
+> | Version | **2.0 — final architecture blueprint** (replaces the earlier high-level draft) |
+> | Scope | Single-account automated trading bot for Shoonya/Noren: market data, strategy, risk, order execution, reconciliation, operations |
+> | Target repository | `omkar222kore/ShoonyaAPI_Code` |
+> | Source repo status | **Private / not readable** — GitHub returned HTTP 404 during preparation |
+> | API baseline | Shoonya public API documentation and `Shoonya-Dev/ShoonyaApi-py` public SDK, checked **30 Dec 2026** |
+> | Status | Reference architecture + implementation specification; **not** a line-by-line review of the private code |
+>
+> **Important:** Because `omkar222kore/ShoonyaAPI_Code` is private, the folder names, class names and code contracts in this document describe the **target architecture**. They are not claims about the exact private files. Share the repository/archive or paste the `bot/` tree and this document can be converted into an as-built document with real file names and line references.
 
 ---
 
-## 1. Overview
+## Table of contents
 
-Shoonya (by Finvasia) provides a **REST API** (login, orders, positions, order book) and a **WebSocket API** (real-time tick data) for Indian stock, commodity, and currency trading. A typical bot built on ShoonyaAPI_Code follows a layered architecture where a Python engine connects to Shoonya servers, receives live market data, runs trading strategies, manages risk, and places orders — all automatically.
+1. [Executive summary](#1-executive-summary)
+2. [Goals, non-goals and design principles](#2-goals-non-goals-and-design-principles)
+3. [Requirements and Shoonya platform constraints](#3-requirements-and-shoonya-platform-constraints)
+4. [High-level architecture](#4-high-level-architecture)
+5. [Component architecture](#5-component-architecture)
+6. [Runtime flows](#6-runtime-flows)
+7. [Strategy architecture](#7-strategy-architecture)
+8. [Risk management architecture](#8-risk-management-architecture)
+9. [Order management and execution semantics](#9-order-management-and-execution-semantics)
+10. [Data architecture](#10-data-architecture)
+11. [Concurrency and event-loop model](#11-concurrency-and-event-loop-model)
+12. [Deployment architecture](#12-deployment-architecture)
+13. [Observability and operations](#13-observability-and-operations)
+14. [Security and compliance](#14-security-and-compliance)
+15. [Failure handling and recovery matrix](#15-failure-handling-and-recovery-matrix)
+16. [Testing and release strategy](#16-testing-and-release-strategy)
+17. [Target repository layout and code contracts](#17-target-repository-layout-and-code-contracts)
+18. [Go-live checklist](#18-go-live-checklist)
+19. [Open questions to finalize against the private repo](#19-open-questions-to-finalize-against-the-private-repo)
+20. [Appendices](#20-appendices)
 
 ---
 
-## 2. High-Level Architecture Diagram
+## 1. Executive summary
 
-```mermaid
-flowchart TB
-    %% External User
-    subgraph User ["👤 User / Trader"]
-        U1[Frontend / Dashboard]
-        U2[Manual Controls]
-    end
+The bot is designed as an **event-driven, fail-closed trading system** with one rule that overrides everything else:
 
-    %% Shoonya Cloud
-    subgraph Shoonya ["☁️ Shoonya Cloud (Finvasia Noren API)"]
-        S1[REST API<br/>Login, Orders,<br/>Positions, Order Book]
-        S2[WebSocket API<br/>Real-time Ticks,<br/>LTP, Depth]
-    end
+> **The broker is the source of truth for orders, fills and positions; the local system is the source of truth for intent, risk decisions and audit history.**
 
-    %% Bot Engine
-    subgraph BotEngine ["🤖 Bot Engine (Python)"]
-        direction TB
-        subgraph Core ["Core Logic"]
-            C1[Configuration<br/>.env, config.py]
-            C2[API Wrapper<br/>shoonya_api.py]
-            C3[Strategy Module<br/>strategy.py]
-            C4[Order Manager<br/>order_manager.py]
-            C5[Risk Manager<br/>risk_manager.py]
-        end
-        subgraph Data ["Data & I/O"]
-            D1[WebSocket Listener<br/>websocket_listener.py]
-            D2[Database<br/>SQLite / PostgreSQL]
-            D3[Logger<br/>logger.py]
-            D4[Utils<br/>utils.py]
-        end
-    end
+The strategy never talks to Shoonya directly. It produces a **signal intent**. That intent must pass through the risk engine and the single-writer order manager before any network call is made. Every state change is persisted before and after the broker call, and every broker event is appended to an audit log.
 
-    %% External Data
-    subgraph External ["📡 External Data (Optional)"]
-        E1[Market Data<br/>Feeds]
-        E2[News / Sentiment<br/>APIs]
-    end
+### 1.1 Architecture in one line
 
-    %% Connections
-    U1 -->|REST UI| C2
-    U2 -->|Manual Override| C4
-    C2 <-->|REST (Login, Orders,<br/>Positions)| S1
-    D1 <-->|WebSocket<br/>Ticks / LTP| S2
-    D1 -->|Tick Stream| C3
-    C3 -->|Signal (BUY/SELL)| C4
-    C4 -->|Risk Check| C5
-    C5 -->|Allow / Block| C4
-    C4 -->|Place / Modify / Cancel| S1
-    C2 -->|Order Status| D2
-    C3 -->|Trade Log| D2
-    C1 -->|Credentials| C2
-    C2 -->|Logs| D3
-    E1 -.->|Reference| C3
-    E2 -.->|Sentiment| C3
-
-    style Shoonya fill:#e1f5e1,stroke:#333,stroke-width:2px
-    style BotEngine fill:#e3f2fd,stroke:#333,stroke-width:2px
-    style User fill:#fff3e0,stroke:#333,stroke-width:2px
+```text
+Market data + order events -> event bus -> strategy -> risk -> OMS -> Shoonya REST/WS -> reconciliation -> state store + alerts
 ```
 
----
+### 1.2 The five planes
 
-## 3. Typical Folder Structure
+| Plane | Components | Responsibility |
+|---|---|---|
+| **Control plane** | Orchestrator, scheduler, operator console | Start/stop, trading mode, kill switch, market-hours jobs, EOD shutdown |
+| **Data plane** | WebSocket client, REST client, bar builder, instrument master | Normalize ticks, bars, quotes, symbols and broker snapshots |
+| **Decision plane** | Strategy runtime, signal engine | Convert market state into a deterministic `Signal`; no side effects |
+| **Execution plane** | Risk engine, order manager, position/PnL | Validate intent, size/price it, submit it, track fills, manage exits |
+| **State & observability plane** | Event store, projections, logs, metrics, alerts, reconciler | Durable audit trail, recovery, monitoring and operator feedback |
 
-Based on common Shoonya API bot repositories, the `bot/` folder usually looks like this:
+### 1.3 Non-negotiable architecture rules
 
-```
-ShoonyaAPI_Code/
-├── bot/
-│   ├── __init__.py
-│   ├── config.py              # API credentials, symbols, risk params
-│   ├── shoonya_api.py         # Shoonya API wrapper (login, orders, quotes)
-│   ├── websocket_listener.py  # WebSocket tick data handler
-│   ├── strategy.py            # Trading logic (entry/exit signals)
-│   ├── order_manager.py       # Order placement, modification, cancellation
-│   ├── risk_manager.py        # Position sizing, stop-loss, max loss checks
-│   ├── database.py            # SQLite/PostgreSQL for trade logs
-│   ├── logger.py              # Logging setup
-│   ├── main.py                # Entry point to run the bot
-│   └── utils.py               # Helper functions (time, formatting)
-├── logs/
-│   └── bot.log
-├── data/
-│   └── trades.db
-├── requirements.txt
-├── .env                       # API key, secret, user ID, password
-└── README.md
-```
+1. **One order path.** Strategy -> risk -> OMS -> broker. No module bypasses the risk engine.
+2. **Persist before send.** An order row and its event are committed before `PlaceOrder` is called.
+3. **No blind retries.** A timeout is an **unknown** outcome, not a failure. Reconcile by the unique `remarks` tag before deciding what happened.
+4. **Unique client correlation.** Every order carries a unique `remarks` / `client_order_id` generated by the OMS. Shoonya has no separate client idempotency key in the order payload.
+5. **Fail closed.** Stale data, unknown order state, failed reconciliation, strategy exception or risk-engine exception blocks **new entries**.
+6. **Separate entries from exits.** A degraded feed or stale data blocks new entries; protective exits and cancel/flatten controls remain available.
+7. **One active bot per account.** The WebSocket allows one connection per session and two live processes on the same account can double-trade.
+8. **Paper and live share the same core.** Only the broker adapter and credential set differ. Paper mode must exercise the same risk and OMS state machines.
+9. **No market orders.** Current Shoonya docs accept `LMT` and `SL-LMT` only. A "market" exit is implemented as an aggressive, price-buffered `LMT` with protection against circuit limits.
+10. **Full audit.** Every signal, risk decision, request, response, broker event, reconciliation correction and operator command is stored with timestamps and correlation IDs.
 
 ---
 
-## 4. Component-by-Component Explanation
+## 2. Goals, non-goals and design principles
 
-### 4.1 Configuration (`config.py` / `.env`)
-Stores sensitive and static values:
-- **Shoonya credentials:** `USER_ID`, `PASSWORD`, `API_KEY`, `SECRET_KEY`
-- **Trading symbols:** `NIFTY`, `BANKNIFTY`, `FINNIFTY`, etc.
-- **Exchange segments:** `NFO`, `NSE`, `CDS`, `MCX`
-- **Product types:** `MIS` (intraday), `NRML` (carry forward), `CNC` (delivery)
-- **Risk parameters:** `MAX_POSITION`, `STOP_LOSS_POINTS`, `TARGET_POINTS`, `DAILY_LOSS_LIMIT`
+### 2.1 Goals
 
-### 4.2 Shoonya API Wrapper (`shoonya_api.py`)
-Handles all communication with Shoonya servers via REST:
-- **Login:** Authenticates user and retrieves a session token
-- **Get Quotes:** Fetches Last Traded Price (LTP) for instruments
-- **Place Order:** Sends buy/sell orders with product type, quantity, price
-- **Get Positions:** Fetches current open positions and P&L
-- **Get Order Book:** Retrieves order status and history
-- **Cancel Order:** Cancels pending orders
+| ID | Goal | Success measure |
+|---|---|---|
+| G1 | Reliable authentication and session management | Session established through OAuth; expiry detected and handled without duplicate orders |
+| G2 | Real-time market data and order events | One WebSocket connection; ticks and `t: "om"` events processed within the configured latency budget |
+| G3 | Deterministic strategy execution | Same bar + same config + same state = same signal; no network calls inside strategy |
+| G4 | Hard risk controls | Pre-trade, in-trade, account-level and kill-switch controls enforced in code |
+| G5 | Correct order lifecycle | Order state matches broker state after every reconnect and periodic reconciliation |
+| G6 | Recoverability | Process restart and WebSocket reconnect rebuild state from the event store + broker snapshots |
+| G7 | Operability | Operator can inspect positions, pause entries, cancel orders, flatten, and stop the bot |
+| G8 | Auditability | Reconstruct any order from signal -> risk decision -> request -> broker events -> fills |
 
-### 4.3 WebSocket Listener (`websocket_listener.py`)
-Shoonya provides real-time market data via WebSocket:
-- Connects to the Shoonya WebSocket endpoint
-- Subscribes to specific instrument tokens
-- Receives live LTP updates, market depth, and trade ticks
-- Pushes tick streams into the strategy module for decision-making
+### 2.2 Non-goals
 
-### 4.4 Strategy Module (`strategy.py`)
-The "brain" of the bot:
-- Receives tick data from the WebSocket listener
-- Applies technical indicators (EMA, RSI, Supertrend, Bollinger Bands, etc.)
-- Generates **BUY / SELL / HOLD** signals based on predefined rules
-- Sends validated signals to the Order Manager
+- Ultra-low-latency colocated/HFT execution.
+- Multi-tenant broker platform or handling other people's accounts.
+- Investment advice, portfolio advisory or tax reporting.
+- Replacing the broker's RMS or exchange risk controls.
+- Tick-level arbitrage requiring custom exchange connectivity.
+- Mobile app or sophisticated trading UI. A CLI/dashboard is sufficient.
 
-### 4.5 Order Manager (`order_manager.py`)
-Executes trades on behalf of the strategy:
-- Places market or limit orders through the API wrapper
-- Modifies existing orders (stop-loss, target adjustments)
-- Cancels pending orders when conditions change
-- Tracks order status: `Open`, `Complete`, `Rejected`, `Cancelled`
-- Handles order retries and logs execution errors
+### 2.3 Design principles
 
-### 4.6 Risk Manager (`risk_manager.py`)
-Protects trading capital:
-- Validates position size before any order is placed
-- Enforces maximum daily loss limits
-- Checks stop-loss and trailing stop rules
-- Blocks trading if risk thresholds are breached
-- Ensures no over-leveraging or excessive exposure
-
-### 4.7 Database & Logger
-- **Database:** Stores every trade (entry price, exit price, P&L, timestamp, order ID)
-- **Logger:** Records info, warnings, and errors for debugging and audit trails
-- **Export:** Trade history can be exported for tax filing and performance analysis
+| Principle | Practical meaning |
+|---|---|
+| **Single responsibility** | Strategy decides "what"; risk decides "whether/how much"; OMS decides "how and when to send"; reconciler decides "what is actually true" |
+| **Event-driven** | Modules communicate via typed events/messages rather than direct cross-module calls where possible |
+| **Idempotent consumers** | Every broker event and snapshot can be applied twice without changing the final state |
+| **Deterministic strategies** | Inputs are explicit; no wall-clock randomness unless injected via a seeded context |
+| **Append-only audit** | Broker events and operator commands are immutable; current state is a projection |
+| **Fail closed for entries, fail safe for exits** | Uncertain state blocks risk-increasing actions; risk-reducing actions stay available |
+| **Observable by default** | Every module emits structured logs, counters and correlation IDs |
 
 ---
 
-## 5. End-to-End Data Flow Diagram
+## 3. Requirements and Shoonya platform constraints
 
-```mermaid
-flowchart LR
-    subgraph Shoonya ["Shoonya Cloud"]
-        A[REST API<br/>Login & Auth]
-        B[WebSocket<br/>Live Ticks]
-        C[Order Server<br/>Execution]
-    end
+### 3.1 Functional requirements
 
-    subgraph Bot ["Bot Engine"]
-        D[main.py<br/>Entry Point]
-        E[API Wrapper<br/>shoonya_api.py]
-        F[WebSocket Listener<br/>Tick Stream]
-        G[Strategy<br/>Signal Engine]
-        H[Risk Manager<br/>Validation]
-        I[Order Manager<br/>Execution]
-        J[Database<br/>Trade Log]
-        K[Logger<br/>Audit Trail]
-    end
+| ID | Requirement |
+|---|---|
+| FR-01 | Authenticate with Shoonya OAuth; store/refresh access token securely; never log secrets |
+| FR-02 | Download and version the instrument master; validate symbols, lot size, tick size and freeze quantity |
+| FR-03 | Subscribe to market data over WebSocket; build time bars; warm up from REST history |
+| FR-04 | Support at least one deterministic strategy with configurable parameters |
+| FR-05 | Evaluate every order intent against pre-trade risk limits |
+| FR-06 | Place, modify and cancel `LMT` / `SL-LMT` orders through Shoonya REST |
+| FR-07 | Consume order updates via WebSocket and reconcile against Order Book / Trade Book / Positions |
+| FR-08 | Maintain positions and realized/unrealized P&L, reconciled to broker positions |
+| FR-09 | Enforce daily loss, exposure, position, order-rate and duplicate-order limits |
+| FR-10 | Provide pause, resume, cancel-all, flatten and emergency-stop controls |
+| FR-11 | Support paper mode, historical replay and deterministic backtests using the same strategy code |
+| FR-12 | Send alerts and expose health/metrics for an operator |
 
-    A <-->|REST Calls| E
-    B <-->|WS Stream| F
-    C <-->|HTTP Orders| I
-    D --> E
-    D --> F
-    F -->|Ticks| G
-    G -->|Signal| H
-    H -->|Approved / Blocked| I
-    I -->|Orders| C
-    I -->|Status| J
-    G -->|Trade Log| J
-    E -->|Logs| K
-    I -->|Logs| K
+### 3.2 Non-functional requirements (targets, not broker guarantees)
 
-    style Shoonya fill:#e1f5e1,stroke:#2e7d32,stroke-width:2px
-    style Bot fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
-```
+| Area | Target |
+|---|---|
+| Decision latency | p95 < 250 ms from closed-bar event to approved order intent |
+| Order submission latency | p95 < 500 ms from approval to REST response, excluding broker/network outages |
+| Tick freshness | Block new entries if the latest tick/bar is older than the configured staleness threshold |
+| Recovery | Restore service or enter safe mode within 60 seconds of a process restart |
+| Data durability | Zero loss of persisted order events; every external side effect has a local record |
+| Safety | Zero duplicate orders after timeouts, retries or reconnects |
+| Availability | Designed for continuous operation during market hours on a single active node |
+| Observability | Every order traceable end-to-end by `client_order_id`, `norenordno` and `strategy_id` |
 
----
+### 3.3 Shoonya/Noren constraints that shape the design
 
-## 6. Strategy Decision Flowchart
+The following points are based on the public Shoonya API documentation as checked on **30 Dec 2026**. Validate them against the account's onboarding pack before go-live.
 
-```mermaid
-flowchart TD
-    Start([START]) --> MarketOpen{Market Open?}
-    MarketOpen -->|No| Wait[Wait for Market Open]
-    Wait --> MarketOpen
-    MarketOpen -->|Yes| GetLTP[Get LTP via<br/>WebSocket]
-    GetLTP --> Indicators[Apply Indicators<br/>EMA, RSI, Supertrend]
-    Indicators --> Signal{Signal Generated?}
-    Signal -->|No| GetLTP
-    Signal -->|Yes| RiskCheck{Risk Check Passed?}
-    RiskCheck -->|No| LogWarn[Log Warning<br/>Skip Trade]
-    LogWarn --> GetLTP
-    RiskCheck -->|Yes| PlaceOrder[Place Order<br/>Market / Limit]
-    PlaceOrder --> Accepted{Order Accepted?}
-    Accepted -->|No| LogError[Log Error]
-    LogError --> GetLTP
-    Accepted -->|Yes| SetSL[Set Stop-Loss<br/>& Target]
-    SetSL --> Monitor[Monitor Position]
-    Monitor --> SLHit{Stop-Loss Hit?}
-    Monitor --> TargetHit{Target Hit?}
-    SLHit -->|Yes| ExitTrade[Exit Trade<br/>Log P&L]
-    TargetHit -->|Yes| ExitTrade
-    SLHit -->|No| Monitor
-    TargetHit -->|No| Monitor
-    ExitTrade --> GetLTP
+| Constraint | Design consequence |
+|---|---|
+| **OAuth login** | Current docs describe a redirect + authorization code + checksum exchange (`GenAcsTok`). Do not store the user's password. The legacy SDK still contains username/password/TOTP helpers, but treat OAuth as the current baseline and confirm the account's enabled method. |
+| **REST host** | `https://api.shoonya.com/NorenWClientAPI/` with form payload `jData=<JSON>&jKey=<access token>`. |
+| **WebSocket host** | `wss://api.shoonya.com/NorenWSAPI/`. Connect frame `t: "a"` includes `uid`, `actid`, `source`, `accesstoken`; wait for `t: "ak"` with `s: "Ok"` before subscribing. |
+| **Order types** | Public Place Order docs list **`LMT` and `SL-LMT` only**; `MKT` is rejected. `CO` / `BO` are not supported product types; use `C`, `M`, `I`. |
+| **Order responses** | OMS can return **HTTP 200 for both accepted and rejected** orders. Always parse `stat` and `emsg`; never use HTTP status alone. |
+| **Order updates** | After a successful WebSocket connect, order events arrive automatically as `t: "om"`; there is no subscribe frame for order updates. |
+| **No replay** | WebSocket events missed while disconnected are **not replayed**. Re-subscribe to market data and reconcile via REST after every reconnect. |
+| **No client idempotency key** | Use a unique `remarks` value as `client_order_id`. On timeout, query Order Book / Order History and match by `remarks`, symbol and quantity before resending. |
+| **Rate limits** | Order placement/modify/cancel ~10 requests/sec per client, burst-limited; REST market data ~1 request/sec per instrument; ONE WebSocket connection per session; historical data has a lower burst allowance. Handle `Rate_Limited` with exponential backoff and jitter. |
+| **SEBI Algo ID** | API orders must carry a broker-empanelled Algo ID; full enforcement is described from **1 April 2026**. Register the strategy with the broker/compliance desk and attach the Algo ID to order payloads. |
+| **Exchange controls** | Symbol master, lot size, tick size, freeze quantity, circuit bands and RMS margin checks still apply. Local risk must not assume broker RMS is the only guardrail. |
 
-    style Start fill:#f9f,stroke:#333,stroke-width:2px
-    style ExitTrade fill:#9f9,stroke:#333,stroke-width:2px
-    style RiskCheck fill:#ffcdd2,stroke:#333,stroke-width:2px
-    style PlaceOrder fill:#fff9c4,stroke:#333,stroke-width:2px
-```
+### 3.4 Assumptions
+
+- One trading account and one active bot process at a time.
+- The bot trades instruments available in the account's enabled exchanges/products.
+- A persistent local disk or database is available.
+- The host has reliable internet, accurate time (NTP), and can reach Shoonya over 443.
+- The operator understands that live trading can lose money; paper/replay testing is mandatory before live capital.
 
 ---
 
-## 7. Sample Code Reference
+## 4. High-level architecture
 
-### `config.py`
+### 4.1 System context
+
+[![High-level architecture — operator, bot platform, Shoonya/Noren and exchange](docs/shoonya-architecture/01-system-context.png)](docs/shoonya-architecture/01-system-context.png)
+
+*Figure 1 — High-level system context. Diagram source: [`docs/shoonya-architecture/01-system-context.mmd`](docs/shoonya-architecture/01-system-context.mmd). Click the image to open it full size.*
+
+**How to read Figure 1**
+
+1. The **Trader / Operator** issues commands from a console or dashboard: start, pause, resume, flatten, cancel-all, inspect state.
+2. The **Orchestrator** owns lifecycle and trading mode. It starts the strategy, risk and OMS workers in the right order.
+3. The **Strategy + Risk + OMS core** reads bars/ticks and order events, produces signals, applies risk checks and submits approved orders.
+4. The **State store** persists orders, events, trades, positions, PnL and audit records. It feeds status and alerts back to the operator.
+5. The **OAuth + REST API** handles authentication, order placement/modification/cancellation, positions, funds, history and REST snapshots.
+6. The **WebSocket gateway** delivers ticks and order events. It is the low-latency path; REST is the reconciliation path.
+
+### 4.2 Control path vs data path
+
+| Path | Direction | Typical messages | Notes |
+|---|---|---|---|
+| **Control path** | Operator -> Orchestrator -> workers | `StartBot`, `PauseEntries`, `Resume`, `CancelAll`, `Flatten`, `SetMode` | Confirmed commands, idempotent, audited |
+| **Market data path** | Shoonya WS -> market data -> bar builder -> strategy | `Tick`, `Depth`, `BarClosed`, `Quote` | Stale or disconnected data blocks entries |
+| **Order intent path** | Strategy -> risk -> OMS -> Shoonya REST | `Signal`, `RiskDecision`, `ApprovedOrder`, `PlaceOrder` | Single-writer OMS, persisted before send |
+| **Order event path** | Shoonya WS -> OMS -> state store | `t: "om"` updates (`New`, `Fill`, `Replaced`, `Canceled`, `Rejected`) | Live source of truth for order state |
+| **Reconciliation path** | Reconciler -> Shoonya REST -> state store | Order Book, Trade Book, Positions, Limits | Runs on startup, reconnect, periodically, EOD |
+| **Observability path** | All modules -> logs/metrics/alerts | Counters, structured events, alerts | Never log tokens or full secrets |
+
+### 4.3 Why this shape
+
+- **Isolation of failure:** a strategy exception cannot directly place an order; a WebSocket disconnect cannot silently leave the bot trading on stale data.
+- **Recoverability:** the OMS can rebuild open orders from the event store and broker snapshots after a crash.
+- **Safety:** risk checks are central and unavoidable, including on manual operator actions.
+- **Auditability:** every order has a local intent, a risk decision and a broker event stream.
+- **Testability:** the strategy, risk and OMS can be tested with deterministic events and a fake broker adapter.
+
+---
+
+## 5. Component architecture
+
+[![Layered component architecture](docs/shoonya-architecture/02-layered-components.png)](docs/shoonya-architecture/02-layered-components.png)
+
+*Figure 2 — Layered component architecture. Wide diagram: click to open full size. Source: [`02-layered-components.mmd`](docs/shoonya-architecture/02-layered-components.mmd).*
+
+### 5.1 Component responsibility matrix
+
+| Component | Primary responsibility | Owns | Must never do |
+|---|---|---|---|
+| **Operator console / CLI** | Commands, status, reports, confirmations | User session, command validation | Place broker orders directly |
+| **Alert dispatcher** | Deduplicate and route alerts | Notification channels, alert state | Block the trading loop on a slow notification |
+| **Orchestrator** | Lifecycle, mode, task supervision | Trading mode (`INIT`…`RUNNING`/`SAFE`) | Contain strategy or order logic |
+| **Scheduler / market calendar** | Market hours, pre-open tasks, EOD square-off jobs | Schedule definitions, holiday calendar | Assume market is open because the clock says so |
+| **Reconciliation job** | Compare local state with broker snapshots and correct drift | Reconciliation runs, mismatch reports | Silently overwrite local state without an audit record |
+| **Market data service** | Normalize ticks/quotes; build bars; track feed health | Subscriptions, bar builder, freshness timestamps | Call the order API |
+| **Instrument master** | Symbol/token/expiry/lot/tick/freeze metadata | Instrument cache and version | Guess symbols or lot sizes |
+| **Strategy runtime** | Evaluate strategy rules and emit signal intents | Strategy instances, warmup state, parameter set | Place/modify/cancel orders or mutate positions |
+| **Risk engine** | Pre-trade checks, exposure/loss limits, kill switch | Risk policy evaluation, risk state | Send orders directly |
+| **Order management service (OMS)** | Order lifecycle, sizing, pricing, rate limiting, broker calls, state machine | Order records, client order IDs, retry policy | Bypass risk or retry blindly |
+| **Position & PnL** | Positions, fills, realized/unrealized PnL, exposure | Position projections | Treat local position as authoritative over a broker mismatch |
+| **Auth/session manager** | OAuth flow, token storage, expiry detection | Access token lifecycle | Log tokens or persist them in plaintext logs |
+| **Shoonya REST client** | Typed HTTP wrapper for Noren endpoints | URL, form encoding, timeouts, response parsing | Contain business decisions |
+| **Shoonya WS client** | Connect, subscribe, parse `t: "a"`, `"ak"`, `"tk"`, `"om"` frames | Socket lifecycle, reconnect hooks | Block the read loop on strategy work |
+| **State store** | Durable event log and projections | Schema, migrations, indexes, backups | Store secrets in logs |
+| **Observability** | Structured logs, metrics, traces, audit queries | Metrics registry, log format, dashboards | Make alert delivery part of the critical order path |
+
+### 5.2 Orchestrator
+
+The orchestrator is the **only component allowed to change the global trading mode**.
+
+#### Lifecycle states
+
+| State | Meaning | Allowed actions |
+|---|---|---|
+| `INIT` | Process starting; configuration loaded | No orders |
+| `AUTHENTICATING` | OAuth/session setup in progress | No orders |
+| `SYNCING` | Download instrument master, warm up bars, fetch positions/orders/funds, reconcile | No entries; cancel/flatten controls available |
+| `READY` | State reconciled, waiting for operator start or market open | Control commands only |
+| `RUNNING` | Entries and exits permitted subject to risk | All normal actions |
+| `SAFE` | Degraded: feed stale, reconciliation mismatch, risk exception, session issue | Blocks new entries; risk-reducing exits remain available |
+| `HALTED` | Manual or kill-switch halt | No new orders except explicitly confirmed flatten/cancel |
+| `SHUTTING_DOWN` | Cancel working orders (configurable), flatten if configured, close connections, flush state | Controlled shutdown only |
+
+#### Orchestrator responsibilities
+
+- Load and validate configuration at startup; refuse to start on invalid or missing critical config.
+- Start workers in dependency order: state store -> auth -> REST/WS -> instrument master -> reconciliation -> market data -> strategy -> risk/OMS -> console.
+- Supervise worker tasks; if a critical worker dies, transition to `SAFE` and alert.
+- Run/trigger scheduled jobs: pre-open sync, market-open readiness check, EOD cancel/square-off, daily rollover.
+- Expose a single status object: mode, feed health, last reconciliation, open orders, positions, PnL, active alerts.
+- On shutdown, stop accepting new signals, cancel optional working orders, optionally flatten, wait for in-flight requests, flush the event store, close WebSocket and logout.
+
+### 5.3 Auth / session manager
+
+- Uses Shoonya OAuth: redirect to the OAuth authorize URL, receive the short-lived authorization code, compute `SHA256(client_id + secret_code + auth_code)`, exchange through `GenAcsTok` / `gen_access_token`, and keep the returned access token (`susertoken` / access token) in memory or a secret store.
+- Sends the token as `jKey` on REST calls and in the WebSocket connect frame as `accesstoken`.
+- Never writes the token to logs, database rows, crash dumps or the console. Redact `jKey`, `accesstoken`, `susertoken`, `Authorization`, cookies and secrets.
+- Detects `Session Expired` / auth errors from any REST response or WebSocket disconnect and transitions the bot to `SAFE` or `AUTHENTICATING`.
+- Supports a re-authentication flow that pauses entries, refreshes the token, then runs a **full reconciliation before resuming**.
+- If token expiry time is known, refreshes proactively; otherwise reacts to failures and reconnects.
+- Logs an audit event on login/logout with timestamp and source, but not the credential value.
+
+### 5.4 Instrument master
+
+The instrument master prevents invalid symbols, wrong lot sizes and wrong tick sizes.
+
+- Downloads the Shoonya symbol master at startup and after daily rollover; stores the version/hash and fetch time.
+- Identifies an instrument by `(exchange, token)` and stores `tradingsymbol`, `exchange`, `token`, `lot_size`, `tick_size`, `freeze_qty`, expiry, option strike/type, circuit band if available.
+- Validates every order symbol against the latest master before submission; for derivatives, refreshes around expiry.
+- Rejects orders whose quantity is not a valid lot multiple or exceeds the freeze quantity. If order splitting is supported, split into child orders with distinct `client_order_id`/`remarks`.
+- Never caches symbols across expiry dates without revalidation.
+- Supports a controlled "stale master" policy: if the master is older than the allowed threshold, block new entries and alert.
+
+### 5.5 Market data service
+
+- Maintains **one** WebSocket connection per session and multiplexes all market subscriptions over it.
+- Handles connect handshake:
+  1. Open `wss://api.shoonya.com/NorenWSAPI/`.
+  2. Send `{"t":"a","uid":...,"actid":...,"source":"API","accesstoken":...}`.
+  3. Wait for `{"t":"ak","s":"Ok"}` before sending any subscription.
+  4. Subscribe to touchline/depth feeds for the configured instruments.
+  5. Distinguish `t:"ak"` (connect ack), `t:"tk"` (touchline ack), `t:"om"` (order update) and other frame types.
+- Runs the socket reader in its own task and pushes parsed frames into bounded queues. A slow strategy must never block the reader.
+- Applies a staleness policy: if the latest tick/bar for a required instrument is older than `max_tick_age_ms` or `max_bar_age_ms` while the market is open, mark the feed `STALE` and block new entries.
+- Builds bars (for example 1-minute OHLCV) from ticks. Handles late/out-of-order ticks with event timestamps and emits `BarClosed` exactly once per `(instrument, timeframe, bar_open_time)`.
+- Uses REST only for warmup/history, quotes snapshots and recovery, not for continuous high-frequency polling.
+- On reconnect, re-sends subscriptions after a successful `ak`; no reliance on missed events.
+- Supports bar persistence so strategy warmup can survive a restart.
+
+### 5.6 Strategy runtime
+
+- Loads one or more strategy instances from configuration; each instance has a stable `strategy_id` and version.
+- Subscribes to closed bars (and optional quote/depth events) for its instruments.
+- Calls strategy logic with an immutable context containing bars, positions, risk budget and configuration.
+- Emits `Signal` intents only. It cannot call broker APIs, modify OMS state or bypass risk.
+- Enforces deduplication by `(strategy_id, instrument, bar_id)` so a replayed/duplicated bar does not produce a second entry.
+- Catches and isolates strategy exceptions per strategy; a failing strategy is disabled and the bot remains safe.
+- Supports shadow/paper mode using the same strategy code.
+
+### 5.7 Risk engine
+
+- Called synchronously (or as an actor message with a decision response) before every risk-increasing action.
+- Evaluates the full pre-trade checklist in [Section 8](#8-risk-management-architecture) and returns an immutable `RiskDecision` (`APPROVED` / `REJECTED` with reason codes).
+- Maintains computed state: open exposure, pending orders, daily realized/unrealized PnL, trade count, consecutive losses, last order time.
+- Enforces kill-switch levels: block entries, cancel working orders, flatten positions.
+- Fails closed: if risk state is stale, reconciliation is pending, or an exception occurs, new entries are rejected and `SAFE` mode is requested.
+- Emits risk metrics and audit events for every decision, including rejections.
+
+### 5.8 Order management service (OMS)
+
+- The **only** component allowed to call order endpoints (`PlaceOrder`, `ModifyOrder`, `CancelOrder`).
+- Accepts only risk-approved orders. Allocates a unique `client_order_id`, maps it to a unique `remarks`, and persists the order intent before sending.
+- Applies a client-side token-bucket rate limiter (configured below the broker's ~10 OPS ceiling).
+- Submits `LMT` and `SL-LMT` only. Converts marketable intents into `LMT` with a configurable price buffer; never assumes `MKT` works.
+- Parses `stat`, `emsg`, `norenordno`; treats a timeout as `UNKNOWN`, not as failure.
+- Processes WebSocket `t:"om"` order updates idempotently and advances the internal state machine.
+- Reconciles `UNKNOWN` orders through Order Book / Order History; does not resend blindly.
+- Manages protective exits, stop-loss orders, cancel/modify flows and EOD cancellation.
+- Emits events for positions, PnL and alerts.
+
+### 5.9 Position & PnL service
+
+- Rebuilds positions from fills/trades and compares them to the broker's position snapshot.
+- Tracks quantity, average price, realized PnL, unrealized PnL (marked to last price), gross/net exposure and product type.
+- Treats broker positions as authoritative during reconciliation; local projections are corrected with an audit record.
+- Distinguishes intraday (`I`/MIS) and carry (`C`/CNC, `M`/NRML) positions for EOD behavior.
+- Never allows stale PnL to satisfy a risk check during an unresolved mismatch.
+
+### 5.10 Reconciliation service
+
+Reconciliation is a first-class safety component, not a debugging script.
+
+**Triggers**
+
+- Startup / after authentication.
+- After every WebSocket reconnect.
+- Periodically during market hours (for example every 30–60 seconds; configurable).
+- After a timeout or unknown order outcome.
+- Before resuming entries from `SAFE`.
+- End of day and daily rollover.
+
+**Procedure**
+
+1. Fetch Order Book, Trade Book, Positions and Limits/Funds via REST.
+2. Normalize broker fields into internal models.
+3. Compare open orders, fills, positions and cash/margin with local projections.
+4. Apply differences idempotently by broker order id / trade id, appending `RECONCILIATION_CORRECTION` events.
+5. If discrepancies remain, stay in `SAFE`, emit a high-severity alert and expose a diff to the operator.
+6. Only resume entries after a clean reconciliation or explicit operator override with an audit trail.
+
+### 5.11 State store and audit log
+
+- SQLite in WAL mode for a single-node deployment; PostgreSQL for stronger durability/concurrency or future multi-process use.
+- Stores an append-only event log plus query-friendly projections (orders, trades, positions, risk snapshots).
+- Enforces unique constraints on `client_order_id`, `(norenordno, event_type, ...)` dedupe keys and trade IDs.
+- Uses decimal/numeric types for prices and money; never binary floating point for financial calculations.
+- Stores timestamps in UTC and converts to IST for display. Store both exchange/event time and local receipt time where available.
+- Backs up the database and verifies restore before relying on it for recovery.
+
+### 5.12 Operator console, alerts and reports
+
+- CLI commands (minimum): `status`, `start`, `pause`, `resume`, `cancel-all`, `flatten`, `reconcile`, `report`, `kill`, `logout`.
+- Risky commands require explicit confirmation (for example typing the account id or `FLATTEN`).
+- Status shows mode, feed health, last reconciliation, open orders, positions, daily PnL, risk utilization and recent alerts.
+- Alerts are deduplicated and rate-limited so an outage does not create an alert storm.
+- Notification failure must never block trading. Use async delivery with retries.
+
+---
+
+## 6. Runtime flows
+
+### 6.1 Authentication and startup
+
+[![OAuth authentication sequence](docs/shoonya-architecture/03-auth-sequence.png)](docs/shoonya-architecture/03-auth-sequence.png)
+
+*Figure 3 — OAuth authorization-code flow. Source: [`03-auth-sequence.mmd`](docs/shoonya-architecture/03-auth-sequence.mmd).*
+
+**Startup sequence**
+
+1. Load config; validate required fields; open state store; run migrations.
+2. Start logging/metrics and alert worker.
+3. Perform OAuth login and obtain the access token.
+4. Download/refresh the instrument master.
+5. Connect WebSocket; wait for `t:"ak"` with `s:"Ok"`; subscribe to market data.
+6. Fetch order book, trade book, positions and limits; reconcile.
+7. Warm up bars from REST history for each strategy; verify no stale/unresolved orders.
+8. Start strategy, risk and OMS loops; enter `READY` (or `RUNNING` if `auto_start=true` and the market is open and all checks pass).
+
+### 6.2 Tick-to-order path
+
+[![Tick-to-order sequence](docs/shoonya-architecture/04-tick-to-order.png)](docs/shoonya-architecture/04-tick-to-order.png)
+
+*Figure 4 — From market tick to approved order and order update. Source: [`04-tick-to-order.mmd`](docs/shoonya-architecture/04-tick-to-order.mmd).*
+
+**Key guarantees in this path**
+
+- Bar closure is event-time based and emits once per `(instrument, timeframe, bar_open_time)`.
+- Strategy emits an intent; risk is a separate gate.
+- OMS persists `PENDING_NEW` before the HTTP call.
+- REST response is parsed with `stat`; a timeout becomes `UNKNOWN`.
+- Order updates arrive on the separate `t:"om"` stream and are deduplicated.
+
+### 6.3 Order lifecycle state machine
+
+[![Order lifecycle state machine](docs/shoonya-architecture/05-order-lifecycle.png)](docs/shoonya-architecture/05-order-lifecycle.png)
+
+*Figure 5 — Internal order state machine. Source: [`05-order-lifecycle.mmd`](docs/shoonya-architecture/05-order-lifecycle.mmd).*
+
+| Internal state | Description | Entry condition |
+|---|---|---|
+| `PENDING_NEW` | Local intent persisted, not yet confirmed | OMS creates order row before REST call |
+| `UNKNOWN` | Outcome unknown due to timeout/transport error | No trustworthy REST response |
+| `OPEN` | Accepted and working at broker | `stat="Ok"` or broker New/Open/Replaced event |
+| `TRIGGER_PENDING` | `SL-LMT` accepted, waiting for trigger | Broker status/report type indicates trigger pending |
+| `PARTIALLY_FILLED` | Some quantity filled, remainder working or cancelled | `fills < qty` and broker reports fills |
+| `FILLED` | Fully executed | Cumulative fills = order quantity |
+| `CANCELED` | Cancelled by user/system/broker/EOD | Confirm via event or order book |
+| `REJECTED` | Rejected by local validation, RMS, OMS or exchange | REST `Not_Ok` or broker Rejected event |
+| `RISK_REJECTED` | Blocked before reaching broker | Local risk decision is `REJECTED` |
+| `NOT_FOUND` | Absent from broker after reconcile window | Reconciliation search exhausted; still alert |
+
+> State transitions must be monotonic and validated. A late/duplicate event for an older state must not move an order backward (for example, an old `Open` event must not overwrite `Filled`).
+
+### 6.4 Timeout and ambiguous order handling
+
+A network timeout after sending `PlaceOrder` is the most dangerous failure mode because the order may exist.
+
+1. OMS marks the order `UNKNOWN`; it does **not** send another order.
+2. OMS records the request timestamp, endpoint, payload hash, unique `remarks`, instrument and quantity.
+3. Reconciler queries Order Book / Order History and searches for the unique `remarks` (fallback: symbol + quantity + side within the time window).
+4. If found: bind `norenordno`, apply broker state, continue lifecycle.
+5. If not found after a configured window and repeated checks: mark `NOT_FOUND`, alert the operator, and require explicit retry approval or a new order with a fresh `remarks`.
+6. Never reuse the same `remarks` for a different intent.
+
+### 6.5 WebSocket disconnect and reconciliation
+
+[![Reconnect and reconciliation flow](docs/shoonya-architecture/07-reconnect-reconcile.png)](docs/shoonya-architecture/07-reconnect-reconcile.png)
+
+*Figure 6 — Safe reconnect and reconciliation. Source: [`07-reconnect-reconcile.mmd`](docs/shoonya-architecture/07-reconnect-reconcile.mmd).*
+
+**Rules**
+
+- On disconnect, immediately mark feed `DEGRADED`/`STALE`; block new entries.
+- Keep risk-reducing controls (cancel, exits, flatten) available via REST.
+- Reconnect with exponential backoff and jitter; after `ak` success, re-subscribe all market feeds.
+- Fetch REST snapshots and reconcile before resuming entries.
+- If the process itself restarts, run the same startup reconciliation and never assume prior in-memory state is valid.
+
+### 6.6 End-of-day shutdown
+
+1. Scheduler detects the configured square-off time (per product/exchange; confirm broker cutoffs).
+2. Stop accepting new entry signals.
+3. Cancel working entry orders; verify cancellations.
+4. Square off intraday positions if configured and permitted; use risk-reducing limits with controlled buffers.
+5. Reconcile orders, trades, positions and limits.
+6. Persist an EOD snapshot and daily report; close WebSocket; optionally logout.
+7. If not flat when required, emit a critical alert and record the residual position.
+
+---
+
+## 7. Strategy architecture
+
+### 7.1 Strategy contract
+
+A strategy is a pure decision function over explicit inputs:
+
 ```python
-import os
-from dotenv import load_dotenv
-load_dotenv()
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal, Protocol
 
-SHOONYA_USER_ID = os.getenv("USER_ID")
-SHOONYA_PASSWORD = os.getenv("PASSWORD")
-SHOONYA_API_KEY = os.getenv("API_KEY")
-SHOONYA_SECRET_KEY = os.getenv("SECRET_KEY")
 
-SYMBOL = "NIFTY"
-EXCHANGE = "NFO"
-PRODUCT = "MIS"
-MAX_POSITION = 1
-STOP_LOSS_POINTS = 50
-TARGET_POINTS = 100
+@dataclass(frozen=True)
+class Bar:
+    instrument: str          # e.g. "NFO:NIFTY..."
+    timeframe: str           # e.g. "1m"
+    open_time: datetime      # event time, UTC
+    close_time: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: int
+    closed: bool = True
+
+
+@dataclass(frozen=True)
+class Signal:
+    strategy_id: str
+    strategy_version: str
+    instrument: str
+    side: Literal["BUY", "SELL"]
+    intent: Literal["ENTRY", "EXIT"]
+    quantity: int
+    order_style: Literal["LIMIT", "SL_LIMIT"] = "LIMIT"
+    limit_price: Decimal | None = None
+    trigger_price: Decimal | None = None
+    stop_loss: Decimal | None = None
+    target: Decimal | None = None
+    valid_until: datetime | None = None
+    bar_id: str = ""          # idempotency key: instrument|timeframe|open_time
+    reason: str = ""
+
+
+class Strategy(Protocol):
+    strategy_id: str
+    version: str
+
+    def warmup_bars(self) -> int: ...
+    def on_bar(self, bar: Bar, ctx: "StrategyContext") -> Signal | None: ...
 ```
 
-### `shoonya_api.py` (simplified)
+**Rules**
+
+- No network, database writes or broker SDK calls inside `on_bar`.
+- No hidden mutable global state that differs between backtest and live.
+- Indicators are computed from the same bar series in both backtest and live; warmup length is explicit.
+- Every signal includes a stable `strategy_id`, version and `bar_id`.
+- Quantity is validated by risk; a strategy should express a **risk budget** or desired quantity, not bypass limits.
+- Use `Decimal` for prices, quantities and money.
+
+### 7.2 Strategy decision flow
+
+[![Strategy order decision flow](docs/shoonya-architecture/06-strategy-decision.png)](docs/shoonya-architecture/06-strategy-decision.png)
+
+*Figure 7 — Bar-to-order decision flow. Source: [`06-strategy-decision.mmd`](docs/shoonya-architecture/06-strategy-decision.mmd).*
+
+### 7.3 Strategy configuration and disablement
+
+- Each strategy has config: enabled flag, instruments, timeframe, parameters, max position, max daily loss, order style and session window.
+- Changing parameters creates a new version/config hash recorded with signals.
+- A strategy can be disabled independently; disabling stops new entries but does not prevent exits.
+- Multiple strategies on the same instrument must net/aggregate exposure at the risk layer; they must not each assume the full account position is theirs.
+
+### 7.4 Backtest / replay / live parity
+
+The same strategy code runs against three event sources:
+
+| Mode | Market data | Order handling | Purpose |
+|---|---|---|---|
+| **Backtest** | Historical bars | Simulated matching model with costs/slippage | Research, parameter validation |
+| **Replay** | Recorded live ticks/bars | Simulated broker or real order lifecycle replay | Regression and incident reproduction |
+| **Paper** | Live WS data | Paper broker adapter using the same OMS/risk contracts | Safe integration test before live |
+| **Live** | Live WS data | Shoonya REST/WS adapter | Real trading |
+
+Parity requirements: same bar construction rules, same strategy inputs, same clock/event ordering and same risk/OMS code paths.
+
+---
+
+## 8. Risk management architecture
+
+Risk is layered. A single check is never sufficient.
+
+### 8.1 Risk layers
+
+| Layer | Scope | Examples |
+|---|---|---|
+| **L0 — Config validation** | Startup | Positive quantity, valid exchange/product, stop/target sanity, risk limits present, Algo ID configured |
+| **L1 — Pre-trade** | Before every entry | Trading mode, stale data, duplicate signal, symbol validity, lot size, price band, notional, position, loss limit, funds, rate cap |
+| **L2 — Order-level** | On placement/modification | Price bounds, quantity notional, freeze quantity, max open orders, max orders per minute |
+| **L3 — Position/account** | Continuous | Max net/gross exposure, max position per instrument, daily loss, drawdown, margin utilization |
+| **L4 — Runtime health** | Continuous | WebSocket freshness, reconciliation status, strategy exceptions, clock skew, queue backpressure |
+| **L5 — Emergency controls** | Manual/automatic | Pause entries, cancel all, flatten all, disable live mode, logout |
+
+### 8.2 Pre-trade checklist (ordered)
+
+Every new entry must pass all checks. Return a specific reason code on rejection.
+
+1. **Mode:** global mode is `RUNNING` and the strategy is enabled.
+2. **Market/permission:** instrument is tradable, exchange/product enabled, within configured session window.
+3. **Signal freshness:** signal is not expired and is from the latest closed bar.
+4. **Duplicate guard:** no existing order/signal for `(strategy_id, instrument, bar_id)`; no conflicting open order.
+5. **Symbol validity:** instrument exists in the current instrument master; symbol not expired.
+6. **Quantity:** integer, `> 0`, multiple of lot size, `<= max_order_qty`, and within freeze quantity or split plan.
+7. **Price:** limit/trigger present where required, `> 0`, aligned to tick size, within configured deviation from LTP and exchange circuit band.
+8. **Notional:** order notional `<= max_order_notional`.
+9. **Position:** resulting long/short position `<= max_position_qty` and `<= max_position_notional` per instrument.
+10. **Exposure:** resulting gross and net exposure `<= max_gross_exposure` / `max_net_exposure`.
+11. **Daily loss:** daily realized + unrealized loss is within `max_daily_loss`; if breached, block entries and trigger kill level 1.
+12. **Drawdown/trade count:** max drawdown, max trades/day and consecutive-loss rules.
+13. **Funds/margin:** cached Limits/Funds show sufficient margin with a safety buffer; do not rely solely on broker RMS rejection.
+14. **Order-rate:** token bucket has capacity; open order count `<= max_open_orders`.
+15. **Algo/compliance:** Algo ID configured and attached; order remarks unique.
+16. **Kill switch:** no active level-1/2/3 kill switch.
+
+### 8.3 Risk configuration example
+
+```yaml
+risk:
+  max_order_qty: 1
+  max_order_notional: 100000
+  max_position_qty:
+    default: 1
+    "NFO:NIFTY": 2
+  max_position_notional: 200000
+  max_gross_exposure: 300000
+  max_net_exposure: 200000
+  max_open_orders: 5
+  max_trades_per_day: 20
+  max_consecutive_losses: 4
+  max_daily_loss: 5000
+  max_drawdown: 7000
+  max_margin_utilization_pct: 40
+  max_tick_age_ms: 2000
+  max_bar_age_ms: 90000
+  max_price_deviation_pct: 2.0
+  order_rate_per_sec: 4        # stay well below broker ~10 OPS
+  order_burst: 2
+  paper_buffer_bps: 10         # aggressive limit buffer for marketable exits
+```
+
+### 8.4 Kill-switch levels
+
+| Level | Name | Actions | Recovery |
+|---|---|---|---|
+| **L1** | Pause entries | Stop new entry signals; keep exits and cancels | Manual resume after checking reason |
+| **L2** | Cancel working orders | L1 + cancel all pending entry orders; verify cancellations | Operator confirms reconciliation |
+| **L3** | Flatten | L2 + submit risk-reducing exit orders for open positions; alert | Operator verifies flat + reconciles |
+| **L4** | Hard halt | L3 + disable live credentials/process; no automatic restart | Manual restart with explicit confirmation |
+
+### 8.5 Risk edge cases
+
+- **Partial fills:** exposure includes filled quantity plus remaining working quantity; do not double-count or ignore either.
+- **Modify/cancel race:** a cancel may arrive after a fill; always apply broker events and reconcile, never assume cancel succeeded because the REST call returned `Ok`.
+- **Stale prices:** if the LTP is stale, risk must value exposure conservatively and block new entries.
+- **Clock skew:** NTP drift or wrong timezone can break market-hours checks and bar timestamps; alert if skew exceeds threshold.
+- **Manual orders:** any operator/manual order must be reconciled and included in exposure; local positions cannot ignore orders placed outside the bot.
+- **Multiple strategies:** aggregate exposure at account/instrument level; a strategy-local limit is not an account limit.
+
+---
+
+## 9. Order management and execution semantics
+
+### 9.1 Order model and payload
+
+```json
+{
+  "client_order_id": "BOT-20261230-000001",
+  "strategy_id": "ema_cross_v1",
+  "instrument": "NFO:NIFTY...",
+  "exchange": "NFO",
+  "tradingsymbol": "NIFTY...",
+  "side": "B",
+  "product": "I",
+  "order_type": "LMT",
+  "quantity": 1,
+  "limit_price": "24500.00",
+  "trigger_price": null,
+  "stop_loss": "24400.00",
+  "target": "24700.00",
+  "algo_id": "REGISTERED-ALGO-ID",
+  "remarks": "BOT-20261230-000001"
+}
+```
+
+Shoonya payload fields (verify exact field names against current docs/account onboarding):
+
+| Field | Example | Notes |
+|---|---|---|
+| `uid` / `actid` | account id | From session/account config; avoid logging |
+| `exch` | `NFO` | `NSE`, `BSE`, `NFO`, `BFO`, `CDS`, `MCX` as enabled |
+| `tsym` | `NIFTY...` | URL-encode special characters such as `&` |
+| `qty` | `1` | Lot-size multiple; respect freeze quantity |
+| `prc` | `24500.00` | Required for `LMT` and `SL-LMT` |
+| `trgprc` | `24400.00` | Required for `SL-LMT`; omit for `LMT` |
+| `prd` | `I` | `C` CNC, `M` NRML, `I` MIS; `CO`/`BO` not supported |
+| `trantype` | `B` / `S` | Buy / sell |
+| `prctyp` | `LMT` / `SL-LMT` | `MKT` rejected in current docs |
+| `ret` | `DAY` / `IOC` | Retention/validity |
+| `dscqty` | `0` | Disclosed quantity where allowed |
+| `ordersource` | `API` | Source identifier |
+| `algo_id` | registered id | Required for API algo orders under SEBI framework |
+| `remarks` | unique client id | Primary correlation key for reconciliation |
+
+### 9.2 Execution rules
+
+- **Pricing:** for an entry that must fill, use a marketable `LMT` at LTP plus/minus a bounded buffer; never send `MKT`.
+- **Rate limiting:** token bucket for place/modify/cancel calls; handle `Rate_Limited` with exponential backoff + jitter and do not hammer the endpoint.
+- **Persistence:** write order + `PENDING_NEW` event before call. If DB write fails, do not call broker.
+- **Response handling:** parse `stat`; `Ok` -> bind `norenordno`; `Not_Ok` -> log `emsg` and map to rejected; transport timeout -> `UNKNOWN`.
+- **Event handling:** validate schema, dedupe, apply state transition, append event, update projections and trigger side effects.
+- **Partial fills:** update filled quantity, average price, position and PnL incrementally; keep order open until remainder is filled/cancelled.
+- **Modify:** only on active orders where allowed; persist the requested change; do not assume success until broker ack/event.
+- **Cancel:** only on active orders; if cancel is rejected because the order filled, apply the fill event and reconcile.
+- **Protective exit:** after an entry fill, create a separate exit/stop order as configured; never assume an entry order implies a stop exists.
+- **Idempotency:** `client_order_id` is unique within the bot database; `remarks` is unique per broker order. Reusing an ID is a bug.
+
+### 9.3 Retry matrix
+
+| Situation | May retry automatically? | Action |
+|---|---|---|
+| Local validation / risk rejection | No | Return reason; fix intent; do not send |
+| HTTP 400/401/403 or `stat="Not_Ok"` validation | No | Map reason; re-auth only for session errors, then reconcile |
+| HTTP 429 / `Rate_Limited` | Yes, with backoff | Token bucket + jitter; never immediate tight loop |
+| DNS/connect timeout **before** request is known to be sent | Cautiously | Prefer marking `UNKNOWN` and reconciling; do not duplicate |
+| Read timeout / connection reset after send | **No** | Mark `UNKNOWN`; reconcile by `remarks` |
+| WebSocket disconnect | Not an order retry | Enter `DEGRADED`; reconnect; reconcile |
+| `Session Expired` | No order retry | Pause entries; re-auth; reconcile; resume only if clean |
+| Exchange rejection (`RMS`, circuit, freeze qty) | No | Log reason; adjust only via a new validated intent |
+
+### 9.4 Position & PnL formulas
+
+- **Average entry price** = weighted average of fills including costs if configured.
+- **Realized PnL** on a closing fill = `(exit_price - avg_entry_price) * closed_qty * direction` minus configured costs (or as configured).
+- **Unrealized PnL** = `(last_price - avg_entry_price) * open_qty * direction`.
+- **Daily PnL** = realized + unrealized - costs/fees since the trading-day start; reset only by an explicit trading-day rollover job.
+- **Exposure** = sum of absolute position notional (gross) and signed position notional (net).
+- Reconcile all of these against broker positions/funds; when they disagree, the broker snapshot wins and the discrepancy is logged.
+
+---
+
+## 10. Data architecture
+
+### 10.1 Entity relationships
+
+[![Data model](docs/shoonya-architecture/09-data-model.png)](docs/shoonya-architecture/09-data-model.png)
+
+*Figure 8 — Core data model. Source: [`09-data-model.mmd`](docs/shoonya-architecture/09-data-model.mmd).*
+
+### 10.2 Core tables
+
+| Table | Purpose | Key fields / constraints |
+|---|---|---|
+| `instruments` | Versioned symbol master | `exchange`, `token`, `tradingsymbol`, `lot_size`, `tick_size`, `freeze_qty`, `valid_from`, `valid_to`; unique `(exchange, token, valid_from)` |
+| `bars` | OHLCV bars | `instrument`, `timeframe`, `open_time`, `open/high/low/close`, `volume`, `closed`; unique `(instrument, timeframe, open_time)` |
+| `signals` | Strategy intents | `signal_id` PK, `strategy_id`, `bar_id`, `instrument`, `side`, `intent`, `payload_json`, `created_at`; unique `(strategy_id, bar_id, instrument)` for entry dedupe |
+| `orders` | Current order projection/intent | `client_order_id` PK, `signal_id`, `norenordno` unique nullable, `exchange`, `tsym`, `side`, `product`, `order_type`, `qty`, `price`, `trigger_price`, `status`, `filled_qty`, `avg_price`, `remarks` unique, timestamps |
+| `order_events` | Append-only broker/order events | `event_id` PK, `client_order_id`, `norenordno`, `source` (`REST`, `WS`, `RECON`), `event_type`, `status`, `payload_json`, `broker_event_time`, `received_at`; dedupe key on broker order id + event type + trade/fill id + status + fill qty |
+| `trades` | Executed fills | `trade_id` / `fill_id`, `client_order_id`, `norenordno`, `exchange`, `tsym`, `qty`, `price`, `side`, `trade_time`; unique broker fill id where available |
+| `positions` | Position projection | `instrument`, `product`, `net_qty`, `avg_price`, `realized_pnl`, `last_price`, `updated_at`; unique `(instrument, product)` |
+| `risk_state` | Daily risk counters | `trading_day`, `realized_pnl`, `unrealized_pnl`, `trade_count`, `consecutive_losses`, `peak_pnl`, `mode`, `kill_level`; unique `trading_day` |
+| `account_snapshots` | Broker limits/positions snapshots | `snapshot_id`, `captured_at`, `source`, `payload_json`, `checksum` |
+| `system_events` | Audit log | `event_id`, `event_type`, `severity`, `actor`, `correlation_id`, `payload_json`, `created_at` |
+
+### 10.3 Data invariants
+
+- Every external side effect has a local record created **before** the side effect (outbox pattern).
+- `orders.client_order_id` and `orders.remarks` are unique; `orders.norenordno` is unique once bound.
+- `order_events` is append-only; projections can be rebuilt by replaying events.
+- A broker fill is counted once; duplicate WebSocket/reconciliation events must not create duplicate trades or double-count PnL.
+- Money and prices use `Decimal`/`NUMERIC`; no binary float arithmetic for order sizing or PnL.
+- Store UTC timestamps; display IST. Keep `event_time` and `received_at` separately.
+- Secrets are never stored in any table, log file or crash report.
+
+### 10.4 Retention and backup
+
+- Keep raw broker events and audit logs for the retention period required by the operator/broker; minimum 90 days recommended for debugging, longer for compliance.
+- Keep bars and signals for backtest/replay reproducibility.
+- Back up the database daily and before/after deployments; encrypt backups; test restore regularly.
+- Use log rotation and retention limits to prevent disk exhaustion during market hours.
+
+---
+
+## 11. Concurrency and event-loop model
+
+### 11.1 Recommended tasks (single process, asyncio)
+
+| Task / worker | Type | Input | Output / side effect |
+|---|---|---|---|
+| `ws_market_reader` | I/O bound | WebSocket frames | `Tick`/`Depth` events into bounded queue |
+| `ws_order_reader` | I/O bound | WebSocket `t:"om"` frames | `OrderUpdate` events into OMS queue |
+| `bar_builder` | CPU-light | Tick queue | `BarClosed` events; persisted bars |
+| `strategy_worker` | CPU-light | Bar/quote + context snapshot | `Signal` intents |
+| `risk_oms_actor` | Single writer | Signals, approvals, broker responses, order updates | Order state transitions; REST calls; DB writes |
+| `reconcile_worker` | Periodic I/O | Timer / triggers | Snapshot diffs; correction events |
+| `persistence_worker` | I/O | Domain events | Durable writes; projections |
+| `alert_worker` | I/O | Alert events | Email/Telegram/Slack with retry |
+| `scheduler` | Timer | Market calendar | Start/stop/EOD jobs |
+| `control_server` | I/O | Operator commands | Validated commands -> orchestrator |
+
+### 11.2 Concurrency rules
+
+1. **Single writer for order state:** only the OMS actor mutates order rows and sends order REST calls. This eliminates most race conditions.
+2. **Bounded queues:** tick and event queues have a maximum size. If a critical queue fills, mark `DEGRADED`, block new entries and alert; do not silently drop order events.
+3. **No blocking calls in the event loop:** use async HTTP/WebSocket or a small thread pool for blocking SDK calls. Never run indicators or DB I/O directly in the WS reader.
+4. **Backpressure policy:** market ticks may be coalesced (keep the latest per instrument) if the consumer falls behind; order events must never be dropped.
+5. **Per-instrument locks / serialization:** strategy and OMS process events for one instrument in order; account-level risk/OMS serialization prevents double-spend of a position limit.
+6. **Persist-then-publish:** write event/outbox in a transaction, then publish to in-memory consumers. On restart, replay undelivered outbox events.
+7. **Clock injection:** use an injectable clock for tests and backtests; avoid `datetime.now()` scattered across the codebase.
+
+### 11.3 Lifecycle supervision
+
+- Every long-running worker is supervised; unexpected exit transitions the bot to `SAFE` and raises an alert.
+- Startup waits for dependencies with timeouts; failure transitions to `SAFE`/failed state, never partially active.
+- Shutdown uses a cancellation scope and waits for in-flight REST calls with a bounded timeout.
+- A watchdog monitors feed age, task liveness, queue depth and reconciliation age.
+
+---
+
+## 12. Deployment architecture
+
+[![Deployment architecture](docs/shoonya-architecture/08-deployment.png)](docs/shoonya-architecture/08-deployment.png)
+
+*Figure 9 — Production deployment topology. Source: [`08-deployment.mmd`](docs/shoonya-architecture/08-deployment.mmd).*
+
+### 12.1 Recommended production topology
+
+- **Single active trading node** in a stable cloud region/VPS with good connectivity to Shoonya; static egress IP if IP whitelisting is enabled.
+- **One bot process** with `restart: unless-stopped` or a systemd unit; a process supervisor for crash recovery.
+- **SQLite WAL** on a local persistent volume for single-node simplicity, or **PostgreSQL** on the same private network for durability and analytical queries.
+- **Docker** packaging with a read-only root filesystem where practical, non-root user, pinned dependencies, explicit env file/secrets mount.
+- **Scheduler** runs inside the bot for market jobs; if external scheduling is used (cron/systemd timer), it triggers a control command and never starts a second bot process.
+- **NTP** enabled and monitored; the host timezone can be UTC but all market-calendar logic must be IST-aware.
+- **Secrets** in a secret manager or a root-owned env file with `0600` permissions; not in git, not in Docker image layers.
+
+### 12.2 High availability and failover
+
+- Do **not** run two active processes on the same trading account; they can both trade and interfere with each other.
+- If HA is required, use **active-passive** with a lease/lock (database advisory lock, Redis lock or cloud leader election) and a single owner at a time.
+- On failover, the new active node must authenticate, reconcile against broker state, and only then enter `RUNNING`.
+- Ensure the old node is fenced (cannot send orders) before the new node is promoted; a stale process with an open WebSocket can still place orders via REST.
+- Accept that WebSocket events during failover are not replayed; reconciliation is mandatory.
+
+### 12.3 Configuration reference
+
+```yaml
+app:
+  env: production              # development | paper | production
+  account_id: "YOUR_ACTID"
+  source: API
+  auto_start: false
+  timezone: Asia/Kolkata
+
+broker:
+  rest_host: "https://api.shoonya.com/NorenWClientAPI/"
+  ws_url: "wss://api.shoonya.com/NorenWSAPI/"
+  request_timeout_s: 10
+  reconnect_base_s: 1
+  reconnect_max_s: 60
+  order_rate_per_sec: 4
+  order_burst: 2
+  algo_id: "REGISTERED-ALGO-ID"
+
+risk:
+  max_order_qty: 1
+  max_daily_loss: 5000
+  max_open_orders: 5
+  max_tick_age_ms: 2000
+  max_bar_age_ms: 90000
+
+storage:
+  url: "sqlite+aiosqlite:///./data/bot.db"
+  backup_dir: "./backups"
+
+observability:
+  log_level: INFO
+  metrics_port: 9100
+  alert_channels: ["telegram"]
+```
+
+Environment variables (never commit real values): `SHOONYA_CLIENT_ID`, `SHOONYA_USER_ID`, `SHOONYA_ACTID`, `SHOONYA_SECRET_CODE`, `SHOONYA_AUTH_CODE` (only during interactive auth), `SHOONYA_ACCESS_TOKEN` (if externally injected), `BOT_CONFIG_PATH`, `BOT_DB_URL`.
+
+### 12.4 Release procedure
+
+1. Run unit/integration/replay tests and static checks.
+2. Build an immutable image/package and record the version/commit.
+3. In paper mode, run a smoke test through WebSocket connect, reconciliation and a simulated order lifecycle.
+4. Stop entries, reconcile, deploy, start in `READY`, verify startup logs, feed health and reconciliation.
+5. Enable `RUNNING` only after operator confirmation.
+6. Rollback: pause entries, stop process, restore previous version, re-authenticate, reconcile, resume only after clean state.
+
+---
+
+## 13. Observability and operations
+
+### 13.1 Structured logging
+
+Use JSON logs with at least: `timestamp`, `level`, `component`, `event`, `correlation_id`, `client_order_id`, `norenordno`, `strategy_id`, `instrument`, `mode`, `message`. Never log tokens, secrets, passwords or full auth headers.
+
+### 13.2 Metrics
+
+| Metric | Why it matters |
+|---|---|
+| `ws_connected`, `ws_reconnects_total`, `ws_last_message_age_ms` | Detect feed degradation |
+| `ticks_total`, `bars_closed_total`, `bar_build_lag_ms` | Data pipeline health |
+| `signals_total`, `signals_rejected_risk_total` | Strategy/risk behaviour |
+| `orders_submitted_total`, `orders_accepted_total`, `orders_rejected_total`, `orders_unknown_total` | Execution health |
+| `order_rest_latency_ms` | Broker/network latency |
+| `open_orders`, `positions_notional`, `gross_exposure`, `net_exposure` | Risk state |
+| `daily_pnl`, `realized_pnl`, `unrealized_pnl`, `drawdown` | Account health |
+| `reconcile_age_s`, `reconcile_mismatches` | Safety |
+| `queue_depth{queue=...}`, `worker_alive{worker=...}` | Backpressure and liveness |
+| `alert_delivery_failures_total` | Notification health |
+
+### 13.3 Alerts and runbooks
+
+| Alert | Severity | Condition | First response |
+|---|---|---|---|
+| WebSocket disconnected | High | No `ak` after reconnect window or socket closed | Verify network, check `SAFE` mode, inspect reconnect logs |
+| Feed stale | High | Tick/bar age exceeds limit during market hours | Do not enable entries until fresh data returns |
+| Order outcome unknown | Critical | Timeout/transport error after `PlaceOrder` | Query Order Book by `remarks`; do not resend |
+| Reconciliation mismatch | Critical | Local vs broker orders/positions differ | Stay `SAFE`; inspect diff; correct via broker snapshot |
+| Session expired | High | REST auth/session error | Re-authenticate; full reconcile before resume |
+| Risk limit breached | High | Daily loss / drawdown / exposure limit | Kill level 1; flatten if configured; review |
+| Order rejected | Medium | `stat=Not_Ok` / Rejected event | Read `emsg`; fix symbol/qty/price/funds |
+| Repeated rate limiting | Medium | `Rate_Limited` beyond threshold | Increase backoff; reduce strategy frequency |
+| Process restart | High | Supervisor restart event | Verify mode is `READY`/`SAFE`, not auto-`RUNNING`; reconcile |
+| Disk/DB failure | Critical | Write error / full disk | Stop new orders; restore DB/disk; reconcile |
+
+**Useful operator commands (conceptual CLI):**
+
+```bash
+bot status                 # mode, feed, reconciliation, positions, PnL, open orders
+bot pause                  # stop new entries
+bot resume                 # resume entries only after risk/reconcile checks
+bot cancel-all             # confirm, cancel working orders, verify
+bot flatten                # confirm, cancel entries and close open positions
+bot reconcile              # force REST snapshot + diff
+bot report --date today    # signals, orders, trades, PnL, rejects
+bot kill --level 3         # emergency halt/flatten
+```
+
+---
+
+## 14. Security and compliance
+
+### 14.1 Credential and secret handling
+
+- Prefer OAuth; never store the account password or TOTP secret in source code, git, chat or logs.
+- Keep access tokens in memory or an encrypted secret store. If persisted for recovery, encrypt at rest and restrict file permissions.
+- Redact `jKey`, `accesstoken`, `susertoken`, `Authorization`, cookies and `secret` fields from logs and error traces.
+- Separate credentials per environment (paper/development vs production); never reuse live credentials in tests.
+- Rotate secrets after suspected exposure; audit access to the trading host.
+
+### 14.2 Network and host security
+
+- HTTPS/WSS only; verify TLS certificates.
+- Restrict inbound access to the operator console (SSH tunnel/VPN/IP allowlist). The bot only needs outbound 443 to Shoonya (and alert channels).
+- Use a static egress IP if Shoonya IP whitelisting is enabled; update whitelist before server migration.
+- Run as a non-root user; keep OS/dependencies patched; lock down the database and backup directory.
+- Do not expose the metrics endpoint publicly without authentication.
+
+### 14.3 Algo and market compliance
+
+- Register the strategy with Shoonya/compliance and attach a valid **SEBI Algo ID** to API orders as required; keep the registration current.
+- Do not modify a registered strategy's logic without checking whether re-registration is needed.
+- Respect order-rate limits, freeze quantities, circuit bands, product permissions and broker RMS.
+- Keep order/trade/audit logs traceable by Algo ID and strategy version.
+- This document is an engineering blueprint, not legal or compliance advice; confirm current SEBI/exchange/broker requirements with the compliance desk.
+
+---
+
+## 15. Failure handling and recovery matrix
+
+| Failure | Detection | Immediate action | Recovery | Operator alert |
+|---|---|---|---|---|
+| WebSocket disconnect | Socket close, ping timeout, `ws_connected=0` | Mode `SAFE`; block new entries; keep exits | Backoff reconnect, `ak` check, re-subscribe, REST reconcile | High |
+| Stale ticks/bars | Age metric exceeds threshold | Block new entries | Wait for fresh data + confirm feed health | High |
+| REST timeout after `PlaceOrder` | No response within timeout | Mark order `UNKNOWN`; no resend | Query Order Book/History by `remarks`; bind or mark `NOT_FOUND` | Critical |
+| REST `Not_Ok` (RMS/validation) | `stat` + `emsg` | Mark/record rejection; do not retry | Fix intent/config; new validated order | Medium |
+| `Rate_Limited` | `emsg` contains rate limit | Backoff with jitter; reduce send rate | Resume when bucket refills | Medium |
+| Session expired | Auth error on REST / WS | Pause entries; `SAFE`/`AUTHENTICATING` | Re-authenticate; reconcile; resume | High |
+| Duplicate WebSocket event | Same fill/event applied twice | Ignore duplicate via dedupe key | Verify position/PnL against Trade Book | Low/Medium |
+| Partial fill then cancel/reject | Fill qty < order qty; cancel/reject event | Update position/PnL; stop managing remainder | Reconcile; decide exit if partial position open | High |
+| Exchange rejects exit/stop | Rejected event / REST rejection | Alert; keep the position protected as far as possible | Retry with valid price/qty only after revalidation; manual intervention | Critical |
+| DB write failure | Exception on persist | **Do not send order**; block new entries | Restore DB, verify durability, reconcile | Critical |
+| Process crash | Supervisor restart / no heartbeat | New process starts in `INIT`/`SYNCING` | Auth -> reconcile -> only then `READY`/`RUNNING` | High |
+| Strategy exception | Exception boundary per strategy | Disable that strategy; keep exits for open positions | Fix config/code; replay; re-enable | High |
+| Risk engine exception | Exception in risk decision | Fail closed: reject new entries; `SAFE` | Restart risk state from persistence + reconcile | Critical |
+| Clock drift | NTP/offset alert | Block entries if beyond threshold | Fix NTP; reconcile bars/orders | Medium |
+| Manual order outside bot | Reconciliation mismatch | `SAFE`; include manual order in exposure | Operator resolves and acknowledges | High |
+
+---
+
+## 16. Testing and release strategy
+
+### 16.1 Test pyramid
+
+| Layer | What to test | Examples |
+|---|---|---|
+| **Unit** | Pure logic | Size/price rounding, PnL formulas, risk rules, state transitions, parsers |
+| **Property-based** | Invariants | Random signal sequences never exceed position/exposure/loss limits; duplicate events are idempotent |
+| **Contract** | Broker adapter | Mocked Noren responses for success, rejection, timeout, partial fill, session expiry, rate limit |
+| **Replay** | Strategy/event pipeline | Replay recorded ticks/bars and compare signals/trades to golden outputs |
+| **Integration** | DB + event bus + fake broker | Full signal -> risk -> OMS -> order update -> position/PnL |
+| **Fault injection** | Failure paths | Drop WebSocket, delay REST response, duplicate fills, corrupt event, DB failure |
+| **Paper** | End-to-end with live market data | Paper broker adapter or broker test credentials; no real orders |
+| **Live pilot** | Small size with explicit operator supervision | 1 lot / minimum size, strict limits, manual monitoring |
+
+### 16.2 Required scenario tests
+
+- Bar closes twice / late tick / out-of-order tick.
+- Duplicate signal for same `bar_id`.
+- `PlaceOrder` timeout after broker actually accepted the order -> reconciliation finds it.
+- `PlaceOrder` timeout with no broker order -> no duplicate, marked `NOT_FOUND`.
+- Partial fill followed by cancel; partial fill followed by reject.
+- WebSocket disconnect with open position and working stop order.
+- REST `Session Expired` during order submission.
+- `Rate_Limited` response and token-bucket recovery.
+- Broker position differs from local state -> reconciliation correction and `SAFE` mode.
+- Manual order placed outside the bot -> detected in reconciliation.
+- Kill switch at levels 1, 2 and 3.
+- Process kill/restart while an order is open.
+
+### 16.3 Release gates
+
+- All critical tests pass; no unresolved critical audit finding.
+- Paper run covers at least a complete session with reconnect and EOD flows.
+- Alerts reach the operator in a drill.
+- Reconciliation clean after restart and reconnect drills.
+- Rollback procedure tested.
+- Risk limits reviewed and signed off by the operator.
+
+---
+
+## 17. Target repository layout and code contracts
+
+> These names are recommended. If the private repo uses different names, keep the responsibilities and interfaces and map the actual files to them.
+
+### 17.1 Recommended tree
+
+```text
+shoonya-bot/
+├── pyproject.toml
+├── README.md
+├── .env.example
+├── config/
+│   ├── base.yaml
+│   ├── paper.yaml
+│   └── strategies/
+│       └── ema_cross_v1.yaml
+├── docs/
+│   └── shoonya-architecture/
+│       ├── 01-system-context.png
+│       ├── 02-layered-components.png
+│       ├── 03-auth-sequence.png
+│       ├── 04-tick-to-order.png
+│       ├── 05-order-lifecycle.png
+│       ├── 06-strategy-decision.png
+│       ├── 07-reconnect-reconcile.png
+│       ├── 08-deployment.png
+│       └── 09-data-model.png
+├── migrations/
+├── scripts/
+│   ├── download_instruments.py
+│   └── replay_day.py
+├── src/shoonya_bot/
+│   ├── __main__.py
+│   ├── config.py
+│   ├── models.py
+│   ├── bus.py
+│   ├── clock.py
+│   ├── orchestrator.py
+│   ├── auth/
+│   │   └── session.py
+│   ├── broker/
+│   │   ├── rest_client.py
+│   │   ├── ws_client.py
+│   │   ├── mapper.py
+│   │   └── paper_broker.py
+│   ├── instruments/
+│   │   └── master.py
+│   ├── market_data/
+│   │   ├── service.py
+│   │   └── bars.py
+│   ├── strategy/
+│   │   ├── runtime.py
+│   │   └── ema_cross.py
+│   ├── risk/
+│   │   ├── engine.py
+│   │   └── policy.py
+│   ├── execution/
+│   │   ├── oms.py
+│   │   ├── rate_limiter.py
+│   │   └── state_machine.py
+│   ├── portfolio/
+│   │   └── positions.py
+│   ├── reconcile/
+│   │   └── service.py
+│   ├── storage/
+│   │   ├── db.py
+│   │   ├── models.py
+│   │   └── repository.py
+│   ├── obs/
+│   │   ├── logging.py
+│   │   ├── metrics.py
+│   │   └── alerts.py
+│   └── ui/
+│       └── cli.py
+└── tests/
+    ├── unit/
+    ├── integration/
+    ├── replay/
+    └── fault/
+```
+
+### 17.2 Core protocols
+
 ```python
-import requests
+from __future__ import annotations
 
-class ShoonyaAPI:
-    def __init__(self):
-        self.session_token = None
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal, Protocol
 
-    def login(self):
-        """Authenticate with Shoonya and get session token."""
-        # POST request to Shoonya login endpoint
-        pass
 
-    def place_order(self, symbol, qty, transaction_type, order_type, price):
-        """Send buy/sell order to Shoonya."""
-        pass
+@dataclass(frozen=True)
+class ApprovedOrder:
+    client_order_id: str
+    signal_id: str
+    strategy_id: str
+    exchange: str
+    tradingsymbol: str
+    side: Literal["B", "S"]
+    product: Literal["C", "M", "I"]
+    order_type: Literal["LMT", "SL_LIMIT"]
+    quantity: int
+    limit_price: Decimal
+    trigger_price: Decimal | None
+    remarks: str
+    algo_id: str | None
 
-    def get_quotes(self, token):
-        """Fetch Last Traded Price (LTP)."""
-        pass
 
-    def get_positions(self):
-        """Fetch current open positions."""
-        pass
+@dataclass(frozen=True)
+class RiskDecision:
+    approved: bool
+    reason_code: str | None
+    approved_quantity: int
+    checks: dict[str, bool]
+
+
+@dataclass(frozen=True)
+class OrderUpdate:
+    norenordno: str
+    status: str
+    report_type: str
+    fills: int
+    avg_price: Decimal
+    raw: dict[str, Any]
+
+
+class BrokerClient(Protocol):
+    async def place_order(self, order: ApprovedOrder) -> dict[str, Any]: ...
+    async def modify_order(self, **kwargs: Any) -> dict[str, Any]: ...
+    async def cancel_order(self, norenordno: str) -> dict[str, Any]: ...
+    async def order_book(self) -> list[dict[str, Any]]: ...
+    async def trade_book(self) -> list[dict[str, Any]]: ...
+    async def positions(self) -> list[dict[str, Any]]: ...
+    async def limits(self) -> dict[str, Any]: ...
+    async def single_order_history(self, norenordno: str) -> list[dict[str, Any]]: ...
+
+
+class RiskPolicy(Protocol):
+    def evaluate(self, order: ApprovedOrder, state: "RiskState") -> RiskDecision: ...
+
+
+class OrderStore(Protocol):
+    async def create_order(self, order: ApprovedOrder) -> None: ...
+    async def append_event(self, update: OrderUpdate) -> None: ...
+    async def get_order(self, client_order_id: str) -> dict[str, Any] | None: ...
 ```
 
-### `main.py`
+### 17.3 Typical OMS pseudo-code
+
 ```python
-from bot.api import ShoonyaAPI
-from bot.strategy import Strategy
-from bot.order_manager import OrderManager
-from bot.websocket_listener import WebSocketListener
+async def submit(self, approved: ApprovedOrder) -> None:
+    # 1. Persist intent and outbox event BEFORE any network call.
+    await self.store.create_order(approved)
 
-def main():
-    api = ShoonyaAPI()
-    api.login()
+    # 2. Client-side ordering guard.
+    await self.rate_limiter.acquire()
 
-    ws = WebSocketListener(api)
-    order_mgr = OrderManager(api)
-    strategy = Strategy(order_mgr)
+    try:
+        response = await self.broker.place_order(approved)
+    except (TimeoutError, ConnectionError) as exc:
+        # Outcome is unknown: never blind-retry.
+        await self.store.mark_unknown(approved.client_order_id, reason=str(exc))
+        await self.reconciler.reconcile_order_by_remarks(approved.remarks)
+        return
 
-    ws.start(callback=strategy.on_tick)
-
-if __name__ == "__main__":
-    main()
+    if response.get("stat") == "Ok":
+        await self.store.bind_broker_order(
+            approved.client_order_id, response["norenordno"]
+        )
+    else:
+        await self.store.mark_rejected(
+            approved.client_order_id,
+            reason=response.get("emsg", "unknown rejection"),
+        )
+        await self.alerts.order_rejected(approved, response.get("emsg"))
 ```
 
+### 17.4 Shoonya API mapping
+
+| Capability | Shoonya REST / WS resource | Python SDK method (legacy/helper naming) | Used by |
+|---|---|---|---|
+| OAuth token exchange | `GenAcsTok` | `gen_access_token` / OAuth SDK | Auth manager |
+| Place order | `PlaceOrder` | `place_order` | OMS |
+| Modify order | `ModifyOrder` | `modify_order` | OMS |
+| Cancel order | `CancelOrder` | `cancel_order` | OMS |
+| Order book | `OrderBook` | `get_order_book` | Reconciler, OMS |
+| Trade book | `TradeBook` | `get_trade_book` | Position/PnL, Reconciler |
+| Order history | `SingleOrdHist` (endpoint name as per current docs/SDK) | `get_singleorderhistory` | Reconciler |
+| Positions | `PositionBook` | `get_positions` | Position/PnL, Reconciler |
+| Funds and limits | `Limits` | `get_limits` | Risk engine, Reconciler |
+| Quotes | `GetQuotes` | `get_quotes` | Market data fallback |
+| Search scrip | `SearchScrip` | `searchscrip` | Instrument master |
+| Security info | `GetSecurity` | `get_security_info` | Instrument master |
+| Historical / time series | `GetTPSeries`, `GetDailyPriceSeries` | `get_time_price_series`, `get_daily_price_series` | Warmup/backtest |
+| Option chain | `GetOptionChain` | `get_option_chain` | Optional derivatives strategy |
+| WebSocket connect | `wss://api.shoonya.com/NorenWSAPI/`, `t:"a"` | `start_websocket` | Market/order feed |
+| Market subscribe | touchline/depth subscribe frame, ack `t:"tk"` | `subscribe` | Market data |
+| Order updates | automatic `t:"om"` messages after connect | callback / order feed handler | OMS |
+| Logout | `Logout` | `logout` | Orchestrator |
+
+> Endpoint names and SDK methods can vary between SDK versions. Verify exact payload field names, especially the `algo_id` field, against the current Shoonya onboarding documentation and the account's API enablement before going live.
+
 ---
 
-## 8. Deployment Architecture (Production Example)
+## 18. Go-live checklist
 
-```mermaid
-flowchart TB
-    subgraph Cloud ["☁️ Cloud Server (VPS / AWS EC2)"]
-        subgraph Bot ["Bot Container / Process"]
-            B1[Python Bot Process<br/>systemd / Docker]
-            B2[Trade Database<br/>PostgreSQL / SQLite]
-            B3[Log Aggregation<br/>ELK / CloudWatch]
-        end
-    end
+### Phase 0 — Build and unit verification
 
-    B1 -->|REST + WebSocket| ShoonyaAPI[(Shoonya API Server)]
-    B1 -->|Trade Logs| B2
-    B1 -->|Metrics| B3
+- [ ] Config schema validates; no secrets in git.
+- [ ] Broker adapter tested with mocked success/reject/timeout/rate-limit responses.
+- [ ] Order state machine has tests for duplicate, late and out-of-order events.
+- [ ] Risk rules have property tests for position/exposure/loss limits.
+- [ ] Decimal arithmetic used for prices, quantities and PnL.
 
-    subgraph Monitoring ["📊 Monitoring & Alerts"]
-        M1[Telegram / Email<br/>Trade Alerts]
-        M2[Dashboard<br/>Grafana / Custom UI]
-    end
+### Phase 1 — Backtest and replay
 
-    B3 --> M1
-    B3 --> M2
+- [ ] Strategy results are reproducible from stored bars.
+- [ ] Replay of a live day reproduces signals and order intents.
+- [ ] Bar builder handles late/duplicate/out-of-order ticks.
+- [ ] Costs/slippage assumptions documented.
 
-    style Cloud fill:#e1f5e1,stroke:#2e7d32,stroke-width:2px
-    style Bot fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
+### Phase 2 — Paper trading
+
+- [ ] OAuth and WebSocket connect succeed with real market data; no real orders are sent.
+- [ ] Full session paper run: startup, warmup, signal, order, fills, PnL, EOD.
+- [ ] Disconnect/reconnect drill passes; reconciliation clean.
+- [ ] Kill switch and flatten drills pass.
+- [ ] Alerts delivered; status/report output reviewed.
+
+### Phase 3 — Live pilot (minimum size)
+
+- [ ] Broker account permissions, product types, exchange segments and Algo ID confirmed.
+- [ ] Static egress IP whitelisted if required.
+- [ ] `auto_start=false`; operator starts manually.
+- [ ] Risk limits conservative; max 1 lot/minimum size; daily loss limit low.
+- [ ] Operator watches the first session; runbook and rollback ready.
+- [ ] First live order reconciled end-to-end against broker Order Book/Trade Book.
+
+### Phase 4 — Incremental scale
+
+- [ ] Scale size/limits only after clean sessions with zero duplicate orders and zero unresolved mismatches.
+- [ ] Review rejections, latency, slippage and PnL attribution by strategy.
+- [ ] Incident postmortems update tests and runbooks.
+
+---
+
+## 19. Open questions to finalize against the private repo
+
+To turn this blueprint into an as-built document, the following information is needed from `omkar222kore/ShoonyaAPI_Code`:
+
+1. Actual `bot/` folder tree and file list; which modules are implemented vs planned.
+2. Broker SDK/version and login method currently used (OAuth vs legacy TOTP/password helper).
+3. Instruments/exchanges traded and strategy logic currently in the repo.
+4. Existing risk limits, order sizing, stop-loss/target handling and EOD behavior.
+5. Whether the order path is synchronous or event-driven; where the WebSocket callback writes state.
+6. Database/storage in use, schema and whether order events are persisted.
+7. Retry/timeout behavior on `PlaceOrder` and reconnect/reconciliation logic.
+8. Deployment target (local machine, VPS, Docker, cloud), scheduler and secrets handling.
+9. Existing tests, logging, alerts and operator controls.
+10. Whether SEBI Algo ID registration and IP whitelisting are already in place.
+
+Once the repository or a zip/archive is available, the same diagrams can be annotated with actual module/file/class names without changing the architecture principles.
+
+---
+
+## 20. Appendices
+
+### Appendix A — Shoonya error/rejection categories
+
+| Category | Examples | Handling |
+|---|---|---|
+| Authentication/session | Session expired, invalid token | Pause entries, re-auth, reconcile |
+| Rate limit | `Rate_Limited` | Backoff + jitter; reduce rate |
+| Validation | Invalid symbol, invalid quantity, price outside circuit, freeze quantity exceeded | Fix order intent; do not auto-retry |
+| RMS | Insufficient margin, exposure limit, square-off window | Recheck funds/positions; block until resolved |
+| Exchange | Rejected by exchange, no liquidity for IOC, instrument halted | Read `emsg`; alert; require revalidation |
+| Transport | Timeout, connection reset, DNS failure | Mark `UNKNOWN`; reconcile; no blind resend |
+
+### Appendix B — Shoonya status/report-type normalization
+
+| Shoonya status / report type | Internal interpretation |
+|---|---|
+| `PENDING`, `PendingNew`, `NewAck`, `PendingReplace`, `PendingCancel` | Pending/acknowledgement; keep prior state if not terminal |
+| `OPEN`, `New`, `Replaced`, `ModAck`, `CanAck` | Active/working; verify against report type |
+| `TRIGGER_PENDING` | SL-LMT waiting for trigger |
+| `Fill` | Fill event; compare cumulative `fillshares` with order quantity |
+| `COMPLETE` | Fully filled (if fills >= qty) or terminal completion; reconcile if ambiguous |
+| `REJECTED`, `Rejected`, `ReplaceRejected`, `CancelRejected` | Rejected or request rejected; update only the affected request |
+| `CANCELED`, `Canceled` | Cancelled; confirm cancel quantity/remainder |
+| Unknown/unmapped | Log raw payload, set `UNKNOWN`, alert, reconcile; never guess |
+
+### Appendix C — Example alert payload
+
+```json
+{
+  "severity": "CRITICAL",
+  "type": "ORDER_OUTCOME_UNKNOWN",
+  "account_id": "YOUR_ACTID",
+  "client_order_id": "BOT-20261230-000001",
+  "instrument": "NFO:NIFTY...",
+  "remarks": "BOT-20261230-000001",
+  "message": "PlaceOrder timed out; order may exist. Reconciliation started.",
+  "created_at": "2026-12-30T09:20:01+05:30"
+}
 ```
 
+### Appendix D — Glossary
+
+| Term | Meaning |
+|---|---|
+| **Noren** | Shoonya/Finvasia API platform and order management system |
+| **`jKey`** | Access token form field on REST requests |
+| **`norenordno`** | Broker order number assigned on acceptance |
+| **`remarks`** | Free-text order tag used here as the unique client correlation id |
+| **`t:"ak"`** | WebSocket connect acknowledgment |
+| **`t:"tk"`** | Touchline (market feed) acknowledgment |
+| **`t:"om"`** | Order update message |
+| **`LMT` / `SL-LMT`** | Limit / stop-loss limit order types supported by PlaceOrder docs |
+| **`C` / `M` / `I`** | CNC / NRML / MIS product types |
+| **OMS** | Order Management Service/System in this bot |
+| **RMS** | Broker risk management system |
+| **Algo ID** | Broker/exchange-empanelled identifier for API/algo strategies |
+| **SAFE** | Trading mode that blocks new entries while preserving risk-reducing controls |
+
+### Appendix E — References
+
+- Shoonya API documentation: <https://shoonya.com/api-documentation>
+- Quick start: <https://shoonya.com/api-documentation/quick-start>
+- Authentication flow: <https://shoonya.com/api-documentation/authentication-flow-overview>
+- WebSocket overview: <https://shoonya.com/api-documentation/websocket-overview>
+- Order update feed: <https://shoonya.com/api-documentation/order-update-feed>
+- Place Order: <https://shoonya.com/api-documentation/place-order>
+- Rate limits: <https://shoonya.com/api-documentation/rate-limits>
+- Risk management: <https://shoonya.com/api-documentation/risk-management>
+- SEBI Algo ID framework: <https://shoonya.com/api-documentation/algo-compliance>
+- Public SDK: <https://github.com/Shoonya-Dev/ShoonyaApi-py>
+
+### Appendix F — Diagram assets
+
+| Figure | Rendered image | Editable source |
+|---|---|---|
+| 1. System context | [`01-system-context.png`](docs/shoonya-architecture/01-system-context.png) | [`01-system-context.mmd`](docs/shoonya-architecture/01-system-context.mmd) |
+| 2. Layered components | [`02-layered-components.png`](docs/shoonya-architecture/02-layered-components.png) | [`02-layered-components.mmd`](docs/shoonya-architecture/02-layered-components.mmd) |
+| 3. Auth sequence | [`03-auth-sequence.png`](docs/shoonya-architecture/03-auth-sequence.png) | [`03-auth-sequence.mmd`](docs/shoonya-architecture/03-auth-sequence.mmd) |
+| 4. Tick-to-order | [`04-tick-to-order.png`](docs/shoonya-architecture/04-tick-to-order.png) | [`04-tick-to-order.mmd`](docs/shoonya-architecture/04-tick-to-order.mmd) |
+| 5. Order lifecycle | [`05-order-lifecycle.png`](docs/shoonya-architecture/05-order-lifecycle.png) | [`05-order-lifecycle.mmd`](docs/shoonya-architecture/05-order-lifecycle.mmd) |
+| 6. Strategy decision | [`06-strategy-decision.png`](docs/shoonya-architecture/06-strategy-decision.png) | [`06-strategy-decision.mmd`](docs/shoonya-architecture/06-strategy-decision.mmd) |
+| 7. Reconnect/reconcile | [`07-reconnect-reconcile.png`](docs/shoonya-architecture/07-reconnect-reconcile.png) | [`07-reconnect-reconcile.mmd`](docs/shoonya-architecture/07-reconnect-reconcile.mmd) |
+| 8. Data model | [`09-data-model.png`](docs/shoonya-architecture/09-data-model.png) | [`09-data-model.mmd`](docs/shoonya-architecture/09-data-model.mmd) |
+| 9. Deployment | [`08-deployment.png`](docs/shoonya-architecture/08-deployment.png) | [`08-deployment.mmd`](docs/shoonya-architecture/08-deployment.mmd) |
+
 ---
 
-## 9. Next Steps to Customize for Your Repo
-
-Your repository `omkar222kore/ShoonyaAPI_Code` is **private**, so I could not read your exact files. To generate a precise, code-accurate version of this document, please do one of the following:
-
-1. **Make the repository public** temporarily
-2. **Invite me as a collaborator** to the repository
-3. **Paste the key files** here (e.g., `bot/main.py`, `bot/strategy.py`, `bot/shoonya_api.py`, folder listing)
-
-Once shared, I will:
-- Map your exact folder structure and file names
-- Identify your custom classes, functions, and logic
-- Draw accurate flowcharts specific to your bot logic
-- Explain every file line-by-line
-
----
-
-## 10. Summary Table
-
-| Component | Responsibility | Key File |
-|-----------|---------------|----------|
-| Configuration | Credentials & risk params | `config.py`, `.env` |
-| API Wrapper | REST communication with Shoonya | `shoonya_api.py` |
-| WebSocket Listener | Real-time tick data | `websocket_listener.py` |
-| Strategy | Buy/Sell signal generation | `strategy.py` |
-| Order Manager | Place/modify/cancel orders | `order_manager.py` |
-| Risk Manager | Capital protection & limits | `risk_manager.py` |
-| Database | Trade history & P&L storage | `database.py` |
-| Logger | Debugging & audit trail | `logger.py` |
-| Entry Point | Orchestrates all modules | `main.py` |
-
----
-
-*Document generated for `vishwajeetkore/opencode` repository. Based on standard Shoonya API (Finvasia) trading-bot architecture.*
+*Prepared for `vishwajeetkore/opencode`. Architecture baseline: public Shoonya/Noren API documentation, checked 30 Dec 2026. Source repository `omkar222kore/ShoonyaAPI_Code` was private at preparation time; this is a reference architecture and build blueprint, not a line-by-line audit of that repository.*

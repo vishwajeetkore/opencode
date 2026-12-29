@@ -1,0 +1,33 @@
+flowchart TB
+    subgraph EDGE["Operator access"]
+        USER["Trader"]
+        ALERT["Email / Telegram / Slack"]
+    end
+
+    subgraph VPC["Production VPC or private network"]
+        subgraph NODE["Single active trading node"]
+            BOT["Bot process<br/>asyncio workers"]
+            DB[("SQLite WAL or PostgreSQL")]
+            AGENT["Metrics and log agent"]
+        end
+
+        SECRETS["Secret manager or protected env"]
+        BACKUP[("Encrypted backups")]
+        NTP["NTP-synchronized clock"]
+    end
+
+    subgraph BROKER["Shoonya / Noren"]
+        API["api.shoonya.com<br/>HTTPS 443"]
+        WS["WebSocket gateway<br/>WSS 443"]
+    end
+
+    USER -->|"HTTPS dashboard or SSH tunnel"| BOT
+    BOT --> DB
+    DB --> BACKUP
+    SECRETS --> BOT
+    NTP --> BOT
+    BOT --> AGENT
+    AGENT --> ALERT
+    BOT --> ALERT
+    BOT -->|"REST"| API
+    BOT -->|"WebSocket"| WS

@@ -1,0 +1,51 @@
+flowchart TB
+    subgraph START["Startup live_start.py"]
+        direction LR
+        LOCK[startup_lock — file lock]
+        CHECK[_ensure_no_bot_running — PID check]
+        WEB[_order_webhook_config — validate URL/token]
+        SHOONYA_AUTH[state.refresh_token — login_shoonya.py<br/>Selenium Chrome headless  to  super_token.txt]
+        FYERS_AUTH[_refresh_fyers_token — fyers_auto_login.py  to  token.txt]
+        PREFLIGHT[_run_preflight — preflight_live.py<br/>capital - margin - Shoonya token - FYERS token<br/>positions - order book]
+    end
+
+    subgraph BOT["Bot process — shoonya_scanner_bot.py --live"]
+        direction TB
+        BOOT[parse args - read_capital_settings<br/>apply_capital_settings - load_state<br/>write PID - clear command]
+        BROKER[ShoonyaBroker — load super_token]
+        SIZING[initialize_daily_sizing_balance<br/>80% of Shoonya available margin or fixed]
+        UNIVERSE[load_universe — universe.json / Excel]
+        STREAM[fyers_stream.start — WebSocket connect + subscribe]
+        RECON[reconcile_positions — PositionBook  to  open_positions<br/>fail-closed if unavailable]
+        MON[start_monitor_thread — 0.5s P&L exit monitor]
+        LOOP[run main loop — warmup - prescreen - scan - EOD]
+    end
+
+    subgraph DASH["Dashboard optional"]
+        DS[_start_dashboard_if_needed — dashboard.py - port 5010]
+    end
+
+    subgraph WH["Order Webhook Sender optional"]
+        WD[order_webhook_sender.py — entries/exits  to  remote listener]
+    end
+
+    LOCK --> CHECK
+    CHECK --> WEB
+    WEB --> SHOONYA_AUTH
+    SHOONYA_AUTH --> FYERS_AUTH
+    FYERS_AUTH --> PREFLIGHT
+    PREFLIGHT --> DS
+    DS --> BOOT
+    BOOT --> BROKER
+    BROKER --> SIZING
+    SIZING --> UNIVERSE
+    UNIVERSE --> STREAM
+    STREAM --> RECON
+    RECON --> MON
+    MON --> LOOP
+    LOOP --> WD
+
+    style START fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style BOT fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
+    style DASH fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+    style WH fill:#e8eaf6,stroke:#3f51b5,stroke-width:2px

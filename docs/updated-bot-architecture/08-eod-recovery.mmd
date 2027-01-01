@@ -1,0 +1,27 @@
+flowchart TD
+    START[EOD at 15:05 / stop at 15:10 /<br/>crash fatal error /<br/>emergency / operator stop]
+    CHECK{Open positions remain?}
+    SQ5M[square_off_engine_due — 5m Short EOD 14:30]
+    SQALL[square_off_all — market exit each position<br/>wait_for_fill  to  record_exit]
+    EMERG[_emergency_square_off — on fatal crash]
+    MON[monitor_worker — continues EOD_EXIT cycle<br/>until flat or STOP_TIME]
+    DONE[eod_control.done set — all flat<br/>final heartbeat - clear PID]
+    FAIL[EOD_EXIT_FAILED — unresolved positions<br/>critical log - manual intervention]
+
+    START --> CHECK
+    CHECK -->|no| DONE
+    CHECK -->|yes| SQ5M
+    SQ5M --> SQALL
+    SQALL --> CHECK
+    START -->|crash| EMERG
+    EMERG --> SQALL
+    CHECK -->|past STOP_TIME & still open| FAIL
+    SQALL -->|still open at STOP_TIME| FAIL
+    DONE -->|flat| END[Bot stopped cleanly]
+    FAIL --> END
+
+    style START fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
+    style SQALL fill:#fff3e0,stroke:#ef6c00,stroke-width:2px
+    style EMERG fill:#ffcdd2,stroke:#c62828,stroke-width:2px
+    style FAIL fill:#ffcdd2,stroke:#c62828,stroke-width:2px
+    style DONE fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px

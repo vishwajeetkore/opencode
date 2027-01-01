@@ -1,0 +1,51 @@
+flowchart TD
+    subgraph DEPLOY["Deployment — Windows Updated_Bot"]
+        direction TB
+        SETUP[SETUP.bat — Python 3.12 - .venv312 - requirements.txt<br/>copy cred.example.yml / fyers_creds.example.json]
+        CONF[cred.yml — Shoonya user/password/webhook<br/>fyers_creds.json — FYERS CLIENT_ID]
+        FAMILY[../Family_Bot/accounts/family.yml — primary sizing<br/>percent-margin / fixed - leverage - slots - capital]
+    end
+
+    subgraph LAUNCHERS["Launchers"]
+        direction LR
+        AUTO[START_AUTO.bat / START_AUTO_LIVE.bat — 09:00 Task Scheduler<br/>ShoonyaPrimary_Start]
+        LIVE[RUN_LIVE.bat / START_LIVE.bat — token refresh - preflight - bot]
+        PAPER[START_PAPER.bat — paper bot, no dashboard]
+        STOP[STOP_AUTO.bat — 15:15 - graceful stop - force-stop recorded PIDs]
+        DEBUG[DEBUG_SHOONYA_LOGIN.bat — token capture only]
+    end
+
+    subgraph RUNTIME["Runtime processes"]
+        direction TB
+        DASH[dashboard.py — Flask port 5010<br/>loopback control - LAN read-only /pnl]
+        BOT[shoonya_scanner_bot.py — main loop 0.5s]
+        WS[order_webhook_sender.py — entries/exits  to  remote]
+        WL[remote_sl_tp_listener.py — remote SL/TP monitor  to  exit]
+    end
+
+    subgraph DATA["Data date-stamped"]
+        direction LR
+        LOGS[logs/bot_live_YYYY-MM-DD.log - live_start - dashboard - webhook]
+        STATE[state/state.json - heartbeat.json - command.json - PIDs]
+        TRADES[trades/trades_YYYY-MM-DD.csv - scans - audit_bars]
+        DATA_DIR[data/universe.json - NSE_symbols_filtered.xlsx - nse_equity_master.xlsx - mis_margin_map.json]
+    end
+
+    SETUP --> CONF
+    CONF --> AUTO
+    FAMILY --> AUTO
+    AUTO --> DASH
+    AUTO --> BOT
+    BOT --> WS
+    BOT --> WL
+    DASH --> STATE
+    BOT --> STATE
+    BOT --> TRADES
+    BOT --> LOGS
+    DASH --> LOGS
+    DATA_DIR --> BOT
+
+    style DEPLOY fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style LAUNCHERS fill:#fff3e0,stroke:#ef6c00,stroke-width:2px
+    style RUNTIME fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
+    style DATA fill:#eceff1,stroke:#37474f,stroke-width:2px

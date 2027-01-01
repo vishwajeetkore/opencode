@@ -1,0 +1,77 @@
+flowchart TB
+    subgraph PRESENTATION["Presentation"]
+        DASH[Dashboard — Flask<br/>HTML/JS - KPIs - charts - tables<br/>Start Paper/Live/Stop - capital edits]
+    end
+
+    subgraph CONTROL["Control / Launch"]
+        LS[live_start.py<br/>File lock - duplicate PID check<br/>Shoonya token refresh Selenium<br/>FYERS token refresh - preflight_live.py<br/>Start dashboard - bot - webhook sender]
+    end
+
+    subgraph ORCHESTRATOR["Orchestrator — shoonya_scanner_bot.py"]
+        direction TB
+        RUN[run — main loop<br/>0.5s tick - command file - EOD]
+        WM[monitor_worker — P&L exit monitor<br/>SL/TP/BE - square_off_engine_due - square_off_all]
+        SS[start_official_warmup — 14-day history cache<br/>15m + optional 5m at 09:05]
+        PS[start_i2_prescreen — i2 filter thread per scan slot]
+        RS[run_scan — per scan slot<br/>NIFTY gate - candidate eval - order entry]
+    end
+
+    subgraph STRATEGY["Strategy — indicators.py"]
+        direction TB
+        SHORT[Short 15m / 5m — 11 checks<br/>PREV_LOW_BB - PREV_HIGH_BB - RSI>=60 - ADX>=22<br/>RED_CANDLE - TURNOVER - DAY_CHG - etc.]
+        LONG[PlusBuy Long 15m — checks<br/>PREV_LOW_LBB - RSI<=40/42 - CLOSE>=LBB<br/>GREEN_CANDLE - VWAP - ADX - PLUSBUY_TRIGGER]
+    end
+
+    subgraph MARKET["Market Data — FYERS"]
+        direction LR
+        FH[fyers_data.py — REST<br/>history - quotes - NIFTY quote<br/>rate-limit token bucket 4.6/s - 300/min]
+        FS[fyers_stream.py — WebSocket<br/>real-time LTP - in-memory 15m/5m candles<br/>bar flush loop]
+    end
+
+    subgraph EXECUTION["Execution — broker.py Shoonya"]
+        direction LR
+        SB[ShoonyaBroker<br/>GetQuotes - TSeries - PlaceOrder<br/>CancelOrder - OrderBook - PositionBook<br/>Limits - GetOrderMargin - wait_for_fill]
+    end
+
+    subgraph STATE["State & Persist — state.py"]
+        direction TB
+        SJ[state.json — open positions - order events<br/>traded_today - completed scans - halt flag<br/>daily balance - nifty_last]
+        TC[trades_YYYY-MM-DD.csv — closed trades]
+        SC[scans_YYYY-MM-DD.csv — scan log]
+        AB[audit_bars_YYYY-MM-DD.csv — indicator audit]
+        HB[heartbeat.json — phase - mode - P&L]
+        CF[capital.json / family.yml primary — sizing<br/>percent-margin / fixed - leverage - slots]
+    end
+
+    DASH -->|HTTP| LS
+    LS -->|spawns / supervises| RUN
+    RUN --> WM
+    RUN --> SS
+    RUN --> PS
+    RUN --> RS
+    RS --> SHORT
+    RS --> LONG
+    SHORT -->|signal| SB
+    LONG -->|signal| SB
+    FH --> RS
+    FS --> RS
+    FS --> WM
+    SB -->|orders/fills/positions| RUN
+    SB -->|positions/limits| WM
+    RUN -->|persist| SJ
+    WM -->|persist| SJ
+    SJ -->|append| TC
+    SJ -->|append| SC
+    RS -->|audit bars| AB
+    RUN -->|write| HB
+    CF -->|read at startup| RUN
+    DASH -->|reads| SJ
+    DASH -->|reads| HB
+    DASH -->|writes capital| CF
+
+    style CONTROL fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style ORCHESTRATOR fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
+    style STRATEGY fill:#fff3e0,stroke:#ef6c00,stroke-width:2px
+    style MARKET fill:#e1f5e1,stroke:#2e7d32,stroke-width:2px
+    style EXECUTION fill:#fce4ec,stroke:#c2185b,stroke-width:2px
+    style STATE fill:#eceff1,stroke:#37474f,stroke-width:2px

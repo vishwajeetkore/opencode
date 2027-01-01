@@ -1,0 +1,48 @@
+flowchart TD
+    START[Scan slot due<br/>10:00-12:00 Short - 12:15-14:30 PlusBuy<br/>+ 09:25-09:55 5m Short]
+    PRE[i2 Pre-screen started 14 min earlier<br/>Low >= UBB*0.9994 AND High >= UBB<br/>price in 80 to 4250]
+    NI[NIFTY gate — i1 15m close vs previous-session close<br/>Short blocked if NIFTY > +0.55%]
+    SH[Fetch i1 official history for shortlisted symbols]
+    EV[Evaluate 11 conditions indicators.entry_status_batch<br/>PREV_LOW_BB - PREV_HIGH_BB - RSI - ADX<br/>RED_CANDLE - VWAP - TURNOVER - DAY_CHG - etc.]
+    CA[Confirm candidates + audit bars<br/>candidate_bar_audit_rows  to  audit_bars CSV]
+    CS[Capital & margin check<br/>percent-margin: 85% of daily balance / slots x leverage<br/>fixed: fixed_capital / slots x leverage<br/>GetOrderMargin dynamic leverage LIVE]
+    EN[Enter position — Shoonya PlaceOrder MKT<br/>wait_for_fill  to  entry_price - qty]
+    PO[Position stored in state.json open_positions<br/>SL = entry*1+/-SL% - TP = entry*1-/+TP%]
+    MO[Monitor worker every 0.5s — LTP FYERS WS / Shoonya quote]
+    SL{SL hit?}
+    TP{TP hit?}
+    BE{BE trigger long +1.5%? lock +0.2%}
+    EX[close_position — market exit order<br/>wait_for_fill  to  record_exit  to  trades CSV]
+    EOD[EOD square-off: 5m @14:30 - all @15:05 - stop @15:10]
+
+    START --> PRE
+    PRE --> NI
+    NI -->|blocked| SKIP1[SKIP — NIFTY_GATE]
+    NI -->|ok| SH
+    SH --> EV
+    EV --> CA
+    CA --> CS
+    CS -->|insufficient margin| SKIP2[SKIP — margin/slots]
+    CS --> EN
+    EN -->|fill incomplete| SKIP3[SKIP — entry fill not complete]
+    EN --> PO
+    PO --> MO
+    MO --> BE
+    BE -->|yes| BESET[Raise SL to breakeven+lock]
+    BESET --> MO
+    BE -->|no| SL
+    SL -->|yes| EX
+    SL -->|no| TP
+    TP -->|yes| EX
+    TP -->|no| MO
+    EX --> POUPDATE[Update unrealized P&L / remove position]
+    POUPDATE --> MO
+    EOD --> EX
+
+    style START fill:#e3f2fd,stroke:#1565c0,stroke-width:2px
+    style STRATEGY fill:#fff3e0,stroke:#ef6c00,stroke-width:2px
+    style EX fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px
+    style EOD fill:#ffcdd2,stroke:#c62828,stroke-width:2px
+    style SKIP1 fill:#eceff1,stroke:#37474f,stroke-width:2px
+    style SKIP2 fill:#eceff1,stroke:#37474f,stroke-width:2px
+    style SKIP3 fill:#eceff1,stroke:#37474f,stroke-width:2px

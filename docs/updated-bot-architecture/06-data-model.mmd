@@ -1,0 +1,11 @@
+erDiagram
+    STATE_JSON ||--o{ OPEN_POSITION : contains
+    STATE_JSON ||--o{ ORDER_EVENT : records
+    STATE_JSON ||--o{ TRADED_TODAY : lists
+    STATE_JSON ||--o{ COMPLETED_SCAN : lists
+    OPEN_POSITION ||--o{ TRADE : closes
+    ORDER_EVENT ||--o{ TRADE : references
+    WEBHOOK_SENT ||--o{ WEBHOOK_ENTRY : deduplicates
+    WEBHOOK_SENT ||--o{ WEBHOOK_EXIT : deduplicates
+    HEARTBEAT ||--o{ STATE_JSON : snapshots
+    CAPITAL_CONFIG ||--o{ STATE_JSON : sizes
